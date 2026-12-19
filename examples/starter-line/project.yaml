@@ -1,0 +1,13 @@
+name: "starter-automotive-line"
+version: "0.1.0"
+description: "SureMimi declarative starter project (OPC UA + Siemens S7CommPlus + Modbus TCP + UDTs + Rhai derived tags)"
+scan_classes:
+  - name: "fast_100ms"
+    interval_ms: 100
+    mode: "subscription_or_poll"
+  - name: "default_1000ms"
+    interval_ms: 1000
+    mode: "subscription_or_poll"
+  - name: "slow_5000ms"
+    interval_ms: 5000
+    mode: "subscription_or_poll"

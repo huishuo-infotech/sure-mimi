@@ -1,0 +1,15 @@
+/target
+*.wal
+.suremimi-wal
+.suremimi-wal/
+__pycache__/
+.pytest_cache/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store

@@ -1,0 +1,37 @@
+# Southbound industrial protocol devices (all `params` values must be strings).
+# Set `enabled: true` and update `endpoint` for your physical controllers.
+
+- name: "SIM_DEMO_LINE"
+  driver: "sim"
+  endpoint: "sim://starter-line"
+  enabled: true
+  params: {}
+
+- name: "OPCUA_PAINT_01"
+  driver: "opcua"
+  endpoint: "opc.tcp://10.10.10.120:4840"
+  enabled: false
+  params:
+    security_policy: "Basic256Sha256"
+    security_mode: "SignAndEncrypt"
+    trust_server_certs: "true"
+    timeout_ms: "5000"
+
+- name: "PLC_WELD_L1"
+  driver: "s7plus"
+  endpoint: "10.10.10.101:102"
+  enabled: false
+  params:
+    tls: "auto"
+    local_tsap: "0x0600"
+    remote_tsap: "SIMATIC-ROOT-HMI"
+    timeout_ms: "5000"
+
+- name: "MODBUS_POWER_01"
+  driver: "modbus"
+  endpoint: "10.10.10.150:502"
+  enabled: false
+  params:
+    unit_id: "1"
+    max_gap: "8"
+    timeout_ms: "3000"

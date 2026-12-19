@@ -1,0 +1,89 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-types",
+    "crates/tag-engine",
+    "crates/storage-config",
+    "crates/driver-sdk",
+    "crates/driver-opcua",
+    "crates/driver-s7plus",
+    "crates/driver-modbus",
+    "crates/driver-sim",
+    "crates/historian",
+    "crates/collector-server",
+    "crates/cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+authors = ["Huishuo SureMimi Contributors"]
+repository = "https://github.com/huishuo-infotech/sure-mimi"
+
+[workspace.dependencies]
+# Internal crates
+suremimi-core-types = { path = "crates/core-types" }
+suremimi-tag-engine = { path = "crates/tag-engine" }
+suremimi-storage-config = { path = "crates/storage-config" }
+suremimi-driver-sdk = { path = "crates/driver-sdk" }
+suremimi-driver-opcua = { path = "crates/driver-opcua" }
+suremimi-driver-s7plus = { path = "crates/driver-s7plus" }
+suremimi-driver-modbus = { path = "crates/driver-modbus" }
+suremimi-driver-sim = { path = "crates/driver-sim" }
+suremimi-historian = { path = "crates/historian" }
+suremimi-collector-server = { path = "crates/collector-server" }
+
+# Standalone open-source Huishuo crates
+s7commplus-rs = { git = "https://github.com/huishuo-infotech/s7commplus-rs.git", tag = "v0.2.0" }
+
+# Async traits, protocols & HTTP
+async-trait = "0.1"
+async-opcua = { version = "0.19", default-features = false, features = ["client"] }
+axum = { version = "0.8", features = ["ws"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+crc32fast = "1.4"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+# Core runtime & concurrency
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+flate2 = "1"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+hashbrown = "0.15"
+ahash = "0.8"
+rustc-hash = "2"
+
+# Serialization & config
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+serde_yaml = "0.9"
+
+# Storage (SQLite bundled, zero OS dependency)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Embedded microsecond expression engine
+rhai = { version = "1", features = ["sync", "only_i64"] }
+
+# CLI, telemetry & benchmarking
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+hdrhistogram = "7"
+fastrand = "2"
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

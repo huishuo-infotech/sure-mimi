@@ -1,0 +1,14 @@
+SureMimi (烁耳)
+Copyright 2026 Huishuo Tech (辉烁科技) and SureMimi Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product depends on third-party open-source software components listed in
+THIRD_PARTY_NOTICES.md, including:
+  - `s7commplus-rs` (Apache-2.0 OR MIT, Huishuo Tech & Contributors)
+  - `async-opcua` (Mozilla Public License 2.0, unmodified upstream crate)
+
+Siemens, SIMATIC, S7-1200, S7-1500, S7-PLCSIM, OPC UA, Modbus, and Eclipse
+Sparkplug are trademarks of their respective owners. SureMimi is an independent
+open-source project and is not affiliated with or endorsed by those trademark
+holders.

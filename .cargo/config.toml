@@ -1,0 +1,4 @@
+[net]
+# Gitee's Smart-HTTP server returns `application/octet-stream` for `git-upload-pack`,
+# which Cargo's built-in libgit2 rejects. Using the system `git` CLI handles it cleanly.
+git-fetch-with-cli = true

@@ -1,0 +1,11 @@
+[package]
+name = "suremimi-core-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core industrial data types, VTQ slots, and declarative schemas for SureMimi"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,18 @@
+[package]
+name = "suremimi-driver-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Protocol-agnostic industrial driver SDK with OPC UA-grade address space browsing, node inspection, and RBE subscriptions"
+
+[dependencies]
+suremimi-core-types.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "suremimi-storage-config"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "SQLite (WAL) configuration metadata store and bidirectional Git-YAML sync for SureMimi"
+
+[dependencies]
+suremimi-core-types.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+thiserror.workspace = true

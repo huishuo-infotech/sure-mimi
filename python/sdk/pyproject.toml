@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "suremimi"
+version = "0.1.0"
+description = "SureMimi (烁耳) zero-dependency Python 3.12 async industrial telemetry, memory tags, and derived tag scripting SDK"
+readme = "../../README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Huishuo Tech", email = "opensource@sh-huishuo.com" }]
+keywords = ["industrial", "iiot", "scada", "plc", "opcua", "s7commplus", "modbus", "sparkplug"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/huishuo-infotech/sure-mimi"
+Repository = "https://github.com/huishuo-infotech/sure-mimi"
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]

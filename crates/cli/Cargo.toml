@@ -1,0 +1,38 @@
+[package]
+name = "suremimi-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SureMimi command-line tool: headless data-acquisition collector server, memory/derived tag engine, config sync, and 1M-tag bench-1m harness"
+
+[[bin]]
+name = "suremimi"
+path = "src/main.rs"
+
+[dependencies]
+suremimi-core-types.workspace = true
+suremimi-tag-engine.workspace = true
+suremimi-storage-config.workspace = true
+suremimi-driver-sdk.workspace = true
+suremimi-driver-opcua.workspace = true
+suremimi-driver-modbus.workspace = true
+suremimi-driver-s7plus.workspace = true
+suremimi-driver-sim.workspace = true
+suremimi-historian.workspace = true
+suremimi-collector-server.workspace = true
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+reqwest.workspace = true
+uuid.workspace = true

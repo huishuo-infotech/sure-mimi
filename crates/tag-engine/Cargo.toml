@@ -1,0 +1,17 @@
+[package]
+name = "suremimi-tag-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "64-shard data-oriented SoA tag engine, UNS path arena, UDT compiler, and Rhai hot expressions"
+
+[dependencies]
+suremimi-core-types.workspace = true
+parking_lot.workspace = true
+hashbrown.workspace = true
+ahash.workspace = true
+rustc-hash.workspace = true
+crossbeam-channel.workspace = true
+rhai.workspace = true
+thiserror.workspace = true

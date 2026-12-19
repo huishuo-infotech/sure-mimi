@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="smi-bg" x1="32" y1="2" x2="32" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1B2840"/>
+      <stop offset="48%" stop-color="#0E1728"/>
+      <stop offset="100%" stop-color="#070D19"/>
+    </linearGradient>
+    <linearGradient id="smi-rim" x1="32" y1="1" x2="32" y2="63" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#64748B" stop-opacity="0.88"/>
+      <stop offset="40%" stop-color="#334155" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#1E293B" stop-opacity="0.9"/>
+    </linearGradient>
+    <linearGradient id="smi-g" x1="12" y1="12" x2="52" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="50%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <radialGradient id="smi-glow" cx="32" cy="32" r="22" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10B981" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14.5" fill="url(#smi-bg)" stroke="url(#smi-rim)" stroke-width="1.6"/>
+  <rect x="3.5" y="3.5" width="57" height="57" rx="13" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="1"/>
+  <circle cx="32" cy="32" r="22" fill="url(#smi-glow)"/>
+  <!-- Outer precision acoustic listening dish / ear contour (left-to-top-to-bottom sweep) -->
+  <path d="M36.5 14.2C25.4 12.6 15.2 20.6 14.5 32C13.9 41.6 20.8 49.4 30.2 50.3C33.8 50.6 36.2 48.2 36.2 45.2C36.2 42.6 34.4 41 32 40.6" stroke="url(#smi-g)" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Inner resonant listening arc -->
+  <path d="M34.5 22.2C28.8 21.4 23.8 25.8 23.8 31.8C23.8 35.8 26.2 38.9 29.8 39.8" stroke="url(#smi-g)" stroke-width="3.2" stroke-linecap="round"/>
+  <!-- Incoming precision telemetry wave arcs on right -->
+  <path d="M41.5 24.5C44.8 26.8 46.5 29.3 46.5 32C46.5 34.7 44.8 37.2 41.5 39.5" stroke="url(#smi-g)" stroke-width="3.2" stroke-linecap="round"/>
+  <path d="M46.8 19.5C50.9 23.1 53 27.3 53 32C53 36.7 50.9 40.9 46.8 44.5" stroke="url(#smi-g)" stroke-width="2.8" stroke-linecap="round" opacity="0.78"/>
+  <!-- Central signal capture node -->
+  <circle cx="32.5" cy="32" r="4" fill="#6EE7B7"/>
+</svg>

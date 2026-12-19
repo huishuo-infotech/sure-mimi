@@ -1,0 +1,15 @@
+[package]
+name = "suremimi-driver-sim"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "1M-tag automotive workshop simulator and sustained COV/storm benchmark driver for SureMimi"
+
+[dependencies]
+suremimi-core-types.workspace = true
+suremimi-tag-engine.workspace = true
+crossbeam-channel.workspace = true
+fastrand.workspace = true
+hdrhistogram.workspace = true
+serde.workspace = true

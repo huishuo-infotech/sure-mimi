@@ -1,0 +1,37 @@
+[package]
+name = "suremimi-collector-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Headless Axum HTTP + Binary WebSocket Delta Collector, Script Memory Tags, and Derived Tag Pipeline Server for SureMimi"
+
+[dependencies]
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+crossbeam-channel.workspace = true
+futures-util.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+rhai.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+suremimi-core-types.workspace = true
+suremimi-driver-modbus.workspace = true
+suremimi-driver-opcua.workspace = true
+suremimi-driver-s7plus.workspace = true
+suremimi-driver-sdk.workspace = true
+suremimi-historian.workspace = true
+suremimi-tag-engine.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tower.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+uuid.workspace = true

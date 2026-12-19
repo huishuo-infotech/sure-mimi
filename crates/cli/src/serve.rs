@@ -1,0 +1,1693 @@
+//! `suremimi serve` — single-binary headless SureMimi Collector Server.
+//!
+//! Launches:
+//! - 64-shard `TagEngine` seeded with either a declarative YAML project (`--config-dir`)
+//!   or the built-in industrial workshop telemetry simulator (SEW3P drives, Paint Oven Zones 1-2,
+//!   JSON sensor payload, KUKA Weld robots, Conveyor status word)
+//! - Edge `HistorianPipeline` (Swinging Door Trending + segmented CRC32 Disk WAL + `MemorySink`)
+//! - Live Derived Tag & Secondary Tag Configuration evaluator (`json_path`, `round_decimals`,
+//!   `bit_index`, `value_map`, Rhai expressions, linear calibration, clamping, deadband)
+//! - Dynamic Script Memory Tags (`/api/v1/memory-tags`)
+//! - Axum HTTP REST API + Binary Delta WebSocket (`/ws/v1/tags`, `8B "SA" + 23B/Δ`)
+
+use crate::driver_runner::spawn_project_drivers;
+use anyhow::{Context, Result};
+use axum::serve::ListenerExt;
+use chrono::Utc;
+use std::io::{Read, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use suremimi_collector_server::{
+    build_router, CollectorState, DriverStatus, GanTunnelConfig, MimiStateStore, MqttBridgeConfig,
+    MqttPayloadFormat, NodeIdentity, PythonWorkerConfig, DEFAULT_HEARTBEAT_INTERVAL,
+};
+use suremimi_core_types::{DataType, Quality, TagId, TagWrite};
+use suremimi_historian::{
+    CachedHistorySink, HistorianPipeline, HistorianPipelineConfig, HistorySink, InfluxDbConfig,
+    InfluxDbSink, MemorySink, QuestDbConfig, QuestDbSink, QuestDbTransport, SdtConfig,
+    TdengineConfig, TdengineSink, WalConfig,
+};
+use suremimi_storage_config::load_from_dir;
+use suremimi_tag_engine::udt::load_project_into_engine;
+use suremimi_tag_engine::{TagEngine, TagRegistration};
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tracing::{info, warn};
+
+const ENV_GAN_TOKEN: &str = "SUREMIMI_GAN_TOKEN";
+const ENV_API_TOKEN: &str = "SUREMIMI_API_TOKEN";
+const ENV_ALLOW_ANONYMOUS_LAN: &str = "SUREMIMI_ALLOW_ANONYMOUS_LAN";
+const ENV_READ_ONLY: &str = "SUREMIMI_READ_ONLY";
+const ENV_MQTT_URL: &str = "SUREMIMI_MQTT_URL";
+const ENV_MQTT_FORMAT: &str = "SUREMIMI_MQTT_FORMAT";
+const ENV_MQTT_TOPIC_PREFIX: &str = "SUREMIMI_MQTT_TOPIC_PREFIX";
+const ENV_MQTT_GROUP_ID: &str = "SUREMIMI_MQTT_GROUP_ID";
+const ENV_MQTT_NODE_ID: &str = "SUREMIMI_MQTT_NODE_ID";
+const ENV_MQTT_USERNAME: &str = "SUREMIMI_MQTT_USERNAME";
+const ENV_MQTT_PASSWORD: &str = "SUREMIMI_MQTT_PASSWORD";
+const ENV_MQTT_QOS: &str = "SUREMIMI_MQTT_QOS";
+const ENV_HISTORIAN_SINK: &str = "SUREMIMI_HISTORIAN_SINK";
+const ENV_TDENGINE_URL: &str = "SUREMIMI_TDENGINE_URL";
+const ENV_TDENGINE_DB: &str = "SUREMIMI_TDENGINE_DB";
+const ENV_TDENGINE_SUPERTABLE: &str = "SUREMIMI_TDENGINE_SUPERTABLE";
+const ENV_TDENGINE_USER: &str = "SUREMIMI_TDENGINE_USER";
+const ENV_TDENGINE_PASS: &str = "SUREMIMI_TDENGINE_PASS";
+const ENV_QUESTDB_URL: &str = "SUREMIMI_QUESTDB_URL";
+const ENV_QUESTDB_TOKEN: &str = "SUREMIMI_QUESTDB_TOKEN";
+const ENV_QUESTDB_MEASUREMENT: &str = "SUREMIMI_QUESTDB_MEASUREMENT";
+const ENV_INFLUXDB_URL: &str = "SUREMIMI_INFLUXDB_URL";
+const ENV_INFLUXDB_ORG: &str = "SUREMIMI_INFLUXDB_ORG";
+const ENV_INFLUXDB_BUCKET: &str = "SUREMIMI_INFLUXDB_BUCKET";
+const ENV_INFLUXDB_TOKEN: &str = "SUREMIMI_INFLUXDB_TOKEN";
+const ENV_INFLUXDB_MEASUREMENT: &str = "SUREMIMI_INFLUXDB_MEASUREMENT";
+
+/// CLI configuration for `suremimi serve`.
+#[derive(Clone, Debug)]
+pub struct ServeConfig {
+    pub bind: String,
+    pub instance_id: String,
+    pub display_name: String,
+    pub site: String,
+    pub workshop: String,
+    pub core_url: Option<String>,
+    pub augen_url: Option<String>,
+    pub gan_token: Option<String>,
+    pub gan_tag_prefix: Option<String>,
+    pub mqtt_url: Option<String>,
+    pub mqtt_format: Option<String>,
+    pub mqtt_topic_prefix: Option<String>,
+    pub mqtt_group_id: Option<String>,
+    pub mqtt_node_id: Option<String>,
+    pub mqtt_username: Option<String>,
+    pub mqtt_password: Option<String>,
+    pub mqtt_qos: Option<u8>,
+    pub sim_interval_ms: u64,
+    pub wal_dir: PathBuf,
+    pub historian_sink: Option<String>,
+    pub tdengine_url: Option<String>,
+    pub tdengine_db: Option<String>,
+    pub tdengine_supertable: Option<String>,
+    pub tdengine_user: Option<String>,
+    pub tdengine_pass: Option<String>,
+    pub questdb_url: Option<String>,
+    pub questdb_token: Option<String>,
+    pub questdb_measurement: Option<String>,
+    pub influxdb_url: Option<String>,
+    pub influxdb_org: Option<String>,
+    pub influxdb_bucket: Option<String>,
+    pub influxdb_token: Option<String>,
+    pub influxdb_measurement: Option<String>,
+    pub config_dir: Option<PathBuf>,
+    pub python_bin: Option<String>,
+    pub disable_python_worker: bool,
+    pub no_sim: bool,
+    pub api_token: Option<String>,
+    pub allow_anonymous_lan: bool,
+    pub read_only: bool,
+    pub parent_stdin_watchdog: bool,
+}
+
+fn resolve_bool_flag(cli_flag: bool, env_key: &str) -> bool {
+    if cli_flag {
+        return true;
+    }
+    std::env::var(env_key)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn validate_bind_security(
+    bind_addr: SocketAddr,
+    api_token: Option<&str>,
+    allow_anonymous_lan: bool,
+) -> Result<()> {
+    if !bind_addr.ip().is_loopback() && api_token.is_none() && !allow_anonymous_lan {
+        anyhow::bail!(
+            "refusing to bind non-loopback address `{bind_addr}` without API authentication: \
+             REST endpoints expose southbound PLC writes (`/api/v1/tags/write`), dynamic driver config, \
+             and managed Python script execution. Set `--api-token <SECRET>` (or `SUREMIMI_API_TOKEN`), \
+             bind to `127.0.0.1`, or explicitly opt in with `--allow-anonymous-lan` (isolated lab networks only)."
+        );
+    }
+    Ok(())
+}
+
+fn normalize_non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn resolve_gan_token(cli_token: Option<&str>, env_token: Option<&str>) -> Option<String> {
+    normalize_non_empty(cli_token).or_else(|| normalize_non_empty(env_token))
+}
+
+fn resolve_opt_with_env(cli_val: Option<&str>, env_key: &str, default_val: &str) -> String {
+    let env_val = std::env::var(env_key).ok();
+    normalize_non_empty(cli_val)
+        .or_else(|| normalize_non_empty(env_val.as_deref()))
+        .unwrap_or_else(|| default_val.to_string())
+}
+
+fn parse_questdb_transport(raw_url: &str) -> Result<(QuestDbTransport, String)> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("--questdb-url must not be empty");
+    }
+    if let Some(addr) = trimmed.strip_prefix("tcp://") {
+        let addr = addr.trim().trim_end_matches('/');
+        if addr.is_empty() {
+            anyhow::bail!("invalid QuestDB TCP URL `{trimmed}`");
+        }
+        return Ok((
+            QuestDbTransport::Tcp {
+                addr: addr.to_string(),
+            },
+            format!("tcp://{addr}"),
+        ));
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let normalized = if let Some(scheme_end) = trimmed.find("://") {
+            let after_scheme = &trimmed[scheme_end + 3..];
+            if !after_scheme.contains('/') {
+                format!("{trimmed}/write")
+            } else if after_scheme.ends_with('/') {
+                format!("{trimmed}write")
+            } else {
+                trimmed.to_string()
+            }
+        } else {
+            trimmed.to_string()
+        };
+        return Ok((
+            QuestDbTransport::Http {
+                url: normalized.clone(),
+                auth_token: None,
+            },
+            normalized,
+        ));
+    }
+    anyhow::bail!(
+        "invalid --questdb-url `{trimmed}` (expected http(s)://host:9000/write or tcp://host:9009)"
+    );
+}
+
+struct WiredHistorian {
+    pipeline: Arc<HistorianPipeline>,
+    memory_cache: Arc<MemorySink>,
+    sink_name: String,
+    sink_target: Option<String>,
+    replayed_wal_points: usize,
+}
+
+fn start_historian_pipeline(
+    cfg: &ServeConfig,
+    hist_cfg: HistorianPipelineConfig,
+) -> Result<WiredHistorian> {
+    let sink_kind = resolve_opt_with_env(
+        cfg.historian_sink.as_deref(),
+        ENV_HISTORIAN_SINK,
+        "memory",
+    )
+    .to_ascii_lowercase();
+
+    let memory_cache = Arc::new(MemorySink::new());
+
+    match sink_kind.as_str() {
+        "memory" | "mem" => {
+            let (pipeline_raw, replayed_wal_points) =
+                HistorianPipeline::start_with_memory_sink_replay(hist_cfg, memory_cache.clone())
+                    .with_context(|| {
+                        format!("failed to start HistorianPipeline at {:?}", cfg.wal_dir)
+                    })?;
+            Ok(WiredHistorian {
+                pipeline: Arc::new(pipeline_raw),
+                memory_cache,
+                sink_name: "memory".to_string(),
+                sink_target: None,
+                replayed_wal_points,
+            })
+        }
+        "tdengine" => {
+            let defaults = TdengineConfig::default();
+            let endpoint_url = resolve_opt_with_env(
+                cfg.tdengine_url.as_deref(),
+                ENV_TDENGINE_URL,
+                &defaults.endpoint_url,
+            );
+            let database = resolve_opt_with_env(
+                cfg.tdengine_db.as_deref(),
+                ENV_TDENGINE_DB,
+                &defaults.database,
+            );
+            let super_table = resolve_opt_with_env(
+                cfg.tdengine_supertable.as_deref(),
+                ENV_TDENGINE_SUPERTABLE,
+                &defaults.super_table,
+            );
+            let username = resolve_opt_with_env(
+                cfg.tdengine_user.as_deref(),
+                ENV_TDENGINE_USER,
+                &defaults.username,
+            );
+            let password = resolve_opt_with_env(
+                cfg.tdengine_pass.as_deref(),
+                ENV_TDENGINE_PASS,
+                &defaults.password,
+            );
+            let target_display = format!("{}/{}", endpoint_url.trim_end_matches('/'), database);
+            let td_sink = TdengineSink::new(TdengineConfig {
+                endpoint_url,
+                database,
+                super_table,
+                username,
+                password,
+                ..defaults
+            })
+            .context("failed to initialize TDengine historian sink")?;
+            let primary: Arc<dyn HistorySink> = Arc::new(td_sink);
+            let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
+            let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
+                format!(
+                    "failed to start TDengine HistorianPipeline at {:?}",
+                    cfg.wal_dir
+                )
+            })?;
+            Ok(WiredHistorian {
+                pipeline: Arc::new(pipeline_raw),
+                memory_cache,
+                sink_name: "tdengine".to_string(),
+                sink_target: Some(target_display),
+                replayed_wal_points: 0,
+            })
+        }
+        "questdb" => {
+            let defaults = QuestDbConfig::default();
+            let raw_url = resolve_opt_with_env(
+                cfg.questdb_url.as_deref(),
+                ENV_QUESTDB_URL,
+                "http://127.0.0.1:9000/write",
+            );
+            let env_qdb_token = std::env::var(ENV_QUESTDB_TOKEN).ok();
+            let qdb_token = resolve_gan_token(cfg.questdb_token.as_deref(), env_qdb_token.as_deref());
+            let measurement = resolve_opt_with_env(
+                cfg.questdb_measurement.as_deref(),
+                ENV_QUESTDB_MEASUREMENT,
+                &defaults.measurement,
+            );
+            let (mut transport, target_display) = parse_questdb_transport(&raw_url)?;
+            if let QuestDbTransport::Http { auth_token, .. } = &mut transport {
+                *auth_token = qdb_token;
+            }
+            let qdb_sink = QuestDbSink::new(QuestDbConfig {
+                transport,
+                measurement,
+                ..defaults
+            })
+            .context("failed to initialize QuestDB historian sink")?;
+            let primary: Arc<dyn HistorySink> = Arc::new(qdb_sink);
+            let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
+            let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
+                format!(
+                    "failed to start QuestDB HistorianPipeline at {:?}",
+                    cfg.wal_dir
+                )
+            })?;
+            Ok(WiredHistorian {
+                pipeline: Arc::new(pipeline_raw),
+                memory_cache,
+                sink_name: "questdb".to_string(),
+                sink_target: Some(target_display),
+                replayed_wal_points: 0,
+            })
+        }
+        "influxdb" | "influx" | "influxdb2" | "influxdb3" => {
+            let defaults = InfluxDbConfig::default();
+            let endpoint_url = resolve_opt_with_env(
+                cfg.influxdb_url.as_deref(),
+                ENV_INFLUXDB_URL,
+                &defaults.endpoint_url,
+            );
+            let org = resolve_opt_with_env(
+                cfg.influxdb_org.as_deref(),
+                ENV_INFLUXDB_ORG,
+                &defaults.org,
+            );
+            let bucket = resolve_opt_with_env(
+                cfg.influxdb_bucket.as_deref(),
+                ENV_INFLUXDB_BUCKET,
+                &defaults.bucket,
+            );
+            let env_influx_tok = std::env::var(ENV_INFLUXDB_TOKEN).ok();
+            let token =
+                resolve_gan_token(cfg.influxdb_token.as_deref(), env_influx_tok.as_deref());
+            let measurement = resolve_opt_with_env(
+                cfg.influxdb_measurement.as_deref(),
+                ENV_INFLUXDB_MEASUREMENT,
+                &defaults.measurement,
+            );
+            let target_display = format!(
+                "{} (org={}, bucket={})",
+                endpoint_url.trim_end_matches('/'),
+                org,
+                bucket
+            );
+            let influx_sink = InfluxDbSink::new(InfluxDbConfig {
+                endpoint_url,
+                org,
+                bucket,
+                token,
+                measurement,
+                ..defaults
+            })
+            .context("failed to initialize InfluxDB historian sink")?;
+            let primary: Arc<dyn HistorySink> = Arc::new(influx_sink);
+            let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
+            let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
+                format!(
+                    "failed to start InfluxDB HistorianPipeline at {:?}",
+                    cfg.wal_dir
+                )
+            })?;
+            Ok(WiredHistorian {
+                pipeline: Arc::new(pipeline_raw),
+                memory_cache,
+                sink_name: "influxdb".to_string(),
+                sink_target: Some(target_display),
+                replayed_wal_points: 0,
+            })
+        }
+        other => {
+            anyhow::bail!(
+                "unsupported --historian-sink `{other}` (expected one of: memory, tdengine, questdb, influxdb)"
+            );
+        }
+    }
+}
+
+/// Dedicated OS-thread stdin EOF watchdog for zero-orphan managed local sidecar launches.
+///
+/// Loops reading from `std::io::stdin()`; as soon as the parent closes the pipe or crashes
+/// (including `SIGKILL -9`), `read()` returns `Ok(0)` or an I/O error. This immediately logs
+/// the shutdown event, signals Axum graceful shutdown, and arms a 700ms hard failsafe thread
+/// so SureMimi always exits well within 1s (and closing its child stdin pipe tears down the
+/// managed Python worker within ~50ms).
+fn spawn_parent_stdin_watchdog(
+    shutdown_notify: Arc<Notify>,
+    watchdog_triggered: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("parent-stdin-watchdog".to_string())
+        .spawn(move || {
+            let mut stdin = std::io::stdin();
+            let mut buf = [0u8; 64];
+            let err_opt: Option<std::io::Error> = loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) => break None,
+                    Ok(_) => {
+                        // Discard any parent keepalive bytes and continue watching for EOF.
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                        continue;
+                    }
+                    Err(err) => break Some(err),
+                }
+            };
+
+            // CRITICAL: Arm the hard failsafe and signal shutdown BEFORE any stdout/tracing I/O!
+            // When the parent process dies via SIGKILL -9, parent's stdout pipe closes at the exact
+            // same instant as stdin — writing to a broken stdout pipe can panic inside tracing_subscriber.
+            let _ = std::thread::Builder::new()
+                .name("sidecar-exit-failsafe".to_string())
+                .spawn(|| {
+                    std::thread::sleep(Duration::from_millis(700));
+                    std::process::exit(0);
+                });
+
+            watchdog_triggered.store(true, Ordering::Release);
+            shutdown_notify.notify_waiters();
+
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if let Some(err) = err_opt {
+                    info!(
+                        %err,
+                        "parent stdin EOF detected; shutting down SureMimi sidecar cleanly"
+                    );
+                } else {
+                    info!("parent stdin EOF detected; shutting down SureMimi sidecar cleanly");
+                }
+            }));
+        });
+}
+
+struct SewDriveTags {
+    act_speed: TagId,
+    set_speed: TagId,
+    act_current: TagId,
+    torque: TagId,
+    fault_code: TagId,
+    status: TagId,
+}
+
+struct OvenZone1Tags {
+    act_temp: TagId,
+    set_temp: TagId,
+    fan_speed: TagId,
+    burner_valve: TagId,
+    sensor_json: TagId,
+}
+
+struct OvenZone2Tags {
+    act_temp: TagId,
+    set_temp: TagId,
+    fan_speed: TagId,
+}
+
+struct WeldRobotTags {
+    weld_current: TagId,
+    weld_voltage: TagId,
+    cycle_time: TagId,
+    spot_count: TagId,
+    status: TagId,
+}
+
+struct WorkshopTags {
+    estop_ok: TagId,
+    door_closed: TagId,
+    sew_drives: Vec<SewDriveTags>,
+    oven_z1: OvenZone1Tags,
+    oven_z2: OvenZone2Tags,
+    weld_r01: WeldRobotTags,
+    weld_r02: WeldRobotTags,
+    conveyor_estop_tripped: TagId,
+    conveyor_status_word: TagId,
+    conveyor_mode_code: TagId,
+}
+
+fn now_ns() -> i64 {
+    Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000)
+}
+
+fn reg_tag(engine: &TagEngine, path: &str, data_type: DataType, history: bool) -> Result<TagId> {
+    let mut reg = TagRegistration::simple(path, data_type);
+    reg.history_enabled = history;
+    engine
+        .register_tag(&reg)
+        .with_context(|| format!("failed to register tag `{path}`"))
+}
+
+fn bootstrap_workshop_tags(engine: &TagEngine) -> Result<WorkshopTags> {
+    let estop_ok = reg_tag(engine, "Plant/Safety/Line1/EStopOk", DataType::I64, true)?;
+    let door_closed = reg_tag(engine, "Plant/Safety/Line1/DoorClosed", DataType::I64, true)?;
+
+    let mut sew_drives = Vec::with_capacity(4);
+    for i in 0..4usize {
+        let base = format!("Plant/Trim/Line1/SEW3P_{i:02}");
+        sew_drives.push(SewDriveTags {
+            act_speed: reg_tag(engine, &format!("{base}/ActSpeed"), DataType::F64, true)?,
+            set_speed: reg_tag(engine, &format!("{base}/SetSpeed"), DataType::F64, true)?,
+            act_current: reg_tag(engine, &format!("{base}/ActCurrent"), DataType::F64, true)?,
+            torque: reg_tag(engine, &format!("{base}/Torque"), DataType::F64, true)?,
+            fault_code: reg_tag(engine, &format!("{base}/FaultCode"), DataType::I64, true)?,
+            status: reg_tag(engine, &format!("{base}/Status"), DataType::I64, true)?,
+        });
+    }
+
+    let oven_z1 = OvenZone1Tags {
+        act_temp: reg_tag(engine, "Plant/Paint/Oven/Zone1/ActTemp", DataType::F64, true)?,
+        set_temp: reg_tag(engine, "Plant/Paint/Oven/Zone1/SetTemp", DataType::F64, true)?,
+        fan_speed: reg_tag(engine, "Plant/Paint/Oven/Zone1/FanSpeed", DataType::F64, true)?,
+        burner_valve: reg_tag(
+            engine,
+            "Plant/Paint/Oven/Zone1/BurnerValve",
+            DataType::F64,
+            true,
+        )?,
+        sensor_json: reg_tag(
+            engine,
+            "Plant/Paint/Oven/Zone1/SensorJson",
+            DataType::Str,
+            false,
+        )?,
+    };
+
+    let oven_z2 = OvenZone2Tags {
+        act_temp: reg_tag(engine, "Plant/Paint/Oven/Zone2/ActTemp", DataType::F64, true)?,
+        set_temp: reg_tag(engine, "Plant/Paint/Oven/Zone2/SetTemp", DataType::F64, true)?,
+        fan_speed: reg_tag(engine, "Plant/Paint/Oven/Zone2/FanSpeed", DataType::F64, true)?,
+    };
+
+    let register_robot = |name: &str| -> Result<WeldRobotTags> {
+        let base = format!("Plant/Weld/Line1/{name}");
+        Ok(WeldRobotTags {
+            weld_current: reg_tag(engine, &format!("{base}/WeldCurrent"), DataType::F64, true)?,
+            weld_voltage: reg_tag(engine, &format!("{base}/WeldVoltage"), DataType::F64, true)?,
+            cycle_time: reg_tag(engine, &format!("{base}/CycleTime"), DataType::F64, true)?,
+            spot_count: reg_tag(engine, &format!("{base}/SpotCount"), DataType::I64, true)?,
+            status: reg_tag(engine, &format!("{base}/Status"), DataType::I64, true)?,
+        })
+    };
+    let weld_r01 = register_robot("KUKA_R01")?;
+    let weld_r02 = register_robot("KUKA_R02")?;
+
+    let conveyor_estop_tripped = reg_tag(
+        engine,
+        "Plant/Trim/Line1/Conveyor/EStopTripped",
+        DataType::I64,
+        true,
+    )?;
+    let conveyor_status_word = reg_tag(
+        engine,
+        "Plant/Trim/Line1/Conveyor/StatusWord",
+        DataType::I64,
+        true,
+    )?;
+    let conveyor_mode_code = reg_tag(
+        engine,
+        "Plant/Trim/Line1/Conveyor/ModeCode",
+        DataType::I64,
+        true,
+    )?;
+
+    let ts = now_ns();
+    let mut init_writes = vec![
+        TagWrite::i64(estop_ok, 1, ts, Quality::GOOD),
+        TagWrite::i64(door_closed, 1, ts, Quality::GOOD),
+        TagWrite::f64(oven_z1.act_temp, 182.345, ts, Quality::GOOD),
+        TagWrite::f64(oven_z1.set_temp, 185.0, ts, Quality::GOOD),
+        TagWrite::f64(oven_z1.fan_speed, 1180.0, ts, Quality::GOOD),
+        TagWrite::f64(oven_z1.burner_valve, 62.5432, ts, Quality::GOOD),
+        TagWrite::f64(oven_z2.act_temp, 176.125, ts, Quality::GOOD),
+        TagWrite::f64(oven_z2.set_temp, 178.0, ts, Quality::GOOD),
+        TagWrite::f64(oven_z2.fan_speed, 1120.0, ts, Quality::GOOD),
+        TagWrite::f64(weld_r01.weld_current, 11.4, ts, Quality::GOOD),
+        TagWrite::f64(weld_r01.weld_voltage, 24.2, ts, Quality::GOOD),
+        TagWrite::f64(weld_r01.cycle_time, 3.8, ts, Quality::GOOD),
+        TagWrite::i64(weld_r01.spot_count, 1024, ts, Quality::GOOD),
+        TagWrite::i64(weld_r01.status, 1, ts, Quality::GOOD),
+        TagWrite::f64(weld_r02.weld_current, 11.1, ts, Quality::GOOD),
+        TagWrite::f64(weld_r02.weld_voltage, 23.9, ts, Quality::GOOD),
+        TagWrite::f64(weld_r02.cycle_time, 4.0, ts, Quality::GOOD),
+        TagWrite::i64(weld_r02.spot_count, 988, ts, Quality::GOOD),
+        TagWrite::i64(weld_r02.status, 1, ts, Quality::GOOD),
+        TagWrite::i64(conveyor_estop_tripped, 0, ts, Quality::GOOD),
+        TagWrite::i64(conveyor_status_word, 0b0011, ts, Quality::GOOD),
+        TagWrite::i64(conveyor_mode_code, 1, ts, Quality::GOOD),
+    ];
+
+    for (idx, drv) in sew_drives.iter().enumerate() {
+        let base_speed = 1450.0 + (idx as f64) * 15.0;
+        init_writes.push(TagWrite::f64(drv.set_speed, base_speed, ts, Quality::GOOD));
+        init_writes.push(TagWrite::f64(drv.act_speed, base_speed, ts, Quality::GOOD));
+        init_writes.push(TagWrite::f64(
+            drv.act_current,
+            12.4 + (idx as f64) * 0.4,
+            ts,
+            Quality::GOOD,
+        ));
+        init_writes.push(TagWrite::f64(
+            drv.torque,
+            46.0 + (idx as f64) * 1.5,
+            ts,
+            Quality::GOOD,
+        ));
+        init_writes.push(TagWrite::i64(drv.fault_code, 0, ts, Quality::GOOD));
+        init_writes.push(TagWrite::i64(drv.status, 1, ts, Quality::GOOD));
+    }
+
+    engine.write_batch(&init_writes);
+    let init_json = r#"{"device":"OVEN_Z1","readings":{"temp":182.3456,"fan_rpm":1180.25,"ok":true},"channels":[{"id":0,"value":62.5432}]}"#;
+    let _ = engine.write_string(oven_z1.sensor_json, Arc::from(init_json), ts, Quality::GOOD);
+
+    Ok(WorkshopTags {
+        estop_ok,
+        door_closed,
+        sew_drives,
+        oven_z1,
+        oven_z2,
+        weld_r01,
+        weld_r02,
+        conveyor_estop_tripped,
+        conveyor_status_word,
+        conveyor_mode_code,
+    })
+}
+
+fn spawn_simulation_loop(
+    tag_engine: Arc<TagEngine>,
+    tags: Arc<WorkshopTags>,
+    state: CollectorState,
+    interval_ms: u64,
+) -> tokio::task::JoinHandle<()> {
+    let tick_ms = interval_ms.max(20);
+    let mut sim_status = DriverStatus {
+        id: "builtin-sim".to_string(),
+        name: "Built-in Workshop Simulator".to_string(),
+        protocol: "simulator".to_string(),
+        endpoint: "sim://workshop".to_string(),
+        tag_count: tag_engine.tag_count(),
+        connected: true,
+        polls: 0,
+        last_error: None,
+        last_poll_ms: Some(Utc::now().timestamp_millis()),
+    };
+    state.upsert_driver_status(sim_status.clone());
+
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(tick_ms));
+        let mut step: u64 = 0;
+        let mut z1_temp = 182.345f64;
+        let mut z2_temp = 176.125f64;
+        let mut drive_speeds = [1450.0f64, 1465.0, 1480.0, 1495.0];
+        let mut r01_spots = 1024i64;
+        let mut r02_spots = 988i64;
+
+        loop {
+            ticker.tick().await;
+            step = step.wrapping_add(1);
+            let t = (step as f64) * (tick_ms as f64) / 1000.0;
+            let ts = now_ns();
+
+            let estop_tripped = tag_engine
+                .read(tags.conveyor_estop_tripped)
+                .and_then(|v| v.value.as_f64())
+                .map(|n| n != 0.0)
+                .unwrap_or(false);
+            let estop_ok = tag_engine
+                .read(tags.estop_ok)
+                .and_then(|v| v.value.as_f64())
+                .map(|n| n != 0.0)
+                .unwrap_or(true);
+            let door_closed = tag_engine
+                .read(tags.door_closed)
+                .and_then(|v| v.value.as_f64())
+                .map(|n| n != 0.0)
+                .unwrap_or(true);
+            let running = !estop_tripped && estop_ok && door_closed;
+
+            let mut writes = Vec::with_capacity(40);
+
+            // 1. SEW3P_00..03 Trim conveyor drives
+            for (idx, drv) in tags.sew_drives.iter().enumerate() {
+                let sp = tag_engine
+                    .read(drv.set_speed)
+                    .and_then(|v| v.value.as_f64())
+                    .unwrap_or(1450.0);
+                let target_speed = if running {
+                    sp + (t * (0.7 + idx as f64 * 0.15) + idx as f64).sin() * 6.5
+                } else {
+                    0.0
+                };
+                drive_speeds[idx] += (target_speed - drive_speeds[idx]) * 0.35;
+                let act_speed = (drive_speeds[idx] * 1000.0).round() / 1000.0;
+
+                let base_load = if running { 11.8 + idx as f64 * 0.45 } else { 0.4 };
+                let speed_ratio = (act_speed / 1450.0).clamp(0.0, 1.5);
+                let act_current = ((base_load * (0.4 + 0.6 * speed_ratio)
+                    + (t * 1.1 + idx as f64 * 0.8).cos() * 0.65)
+                    * 1000.0)
+                    .round()
+                    / 1000.0;
+                let torque = ((act_current * 3.75 + (t * 0.9 + idx as f64).sin() * 1.2) * 1000.0)
+                    .round()
+                    / 1000.0;
+                let status_val = if running { 1i64 } else { 2i64 };
+                let fault_val = if estop_tripped { 101i64 } else { 0i64 };
+
+                writes.push(TagWrite::f64(drv.act_speed, act_speed, ts, Quality::GOOD));
+                writes.push(TagWrite::f64(
+                    drv.act_current,
+                    act_current,
+                    ts,
+                    Quality::GOOD,
+                ));
+                writes.push(TagWrite::f64(drv.torque, torque, ts, Quality::GOOD));
+                writes.push(TagWrite::i64(drv.status, status_val, ts, Quality::GOOD));
+                writes.push(TagWrite::i64(drv.fault_code, fault_val, ts, Quality::GOOD));
+            }
+
+            // 2. Paint Oven Zone 1 & Zone 2 thermal loops (keep 4 decimals to showcase round_decimals)
+            let z1_sp = tag_engine
+                .read(tags.oven_z1.set_temp)
+                .and_then(|v| v.value.as_f64())
+                .unwrap_or(185.0);
+            let z1_target = z1_sp + (t * 0.22).sin() * 1.85;
+            z1_temp += (z1_target - z1_temp) * 0.15;
+            let z1_temp_r = (z1_temp * 10_000.0).round() / 10_000.0;
+            let z1_fan = ((1180.0 + (t * 0.5).sin() * 14.37) * 100.0).round() / 100.0;
+            let z1_valve =
+                ((58.0 + (z1_sp - z1_temp) * 3.5 + (t * 0.4).cos() * 2.5).clamp(5.0, 100.0)
+                    * 10_000.0)
+                    .round()
+                    / 10_000.0;
+
+            writes.push(TagWrite::f64(
+                tags.oven_z1.act_temp,
+                z1_temp_r,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::f64(
+                tags.oven_z1.fan_speed,
+                z1_fan,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::f64(
+                tags.oven_z1.burner_valve,
+                z1_valve,
+                ts,
+                Quality::GOOD,
+            ));
+
+            let z2_sp = tag_engine
+                .read(tags.oven_z2.set_temp)
+                .and_then(|v| v.value.as_f64())
+                .unwrap_or(178.0);
+            let z2_target = z2_sp + (t * 0.18 + 1.0).sin() * 1.45;
+            z2_temp += (z2_target - z2_temp) * 0.15;
+            let z2_temp_r = (z2_temp * 10_000.0).round() / 10_000.0;
+            let z2_fan = ((1120.0 + (t * 0.45 + 0.6).cos() * 12.0) * 100.0).round() / 100.0;
+
+            writes.push(TagWrite::f64(
+                tags.oven_z2.act_temp,
+                z2_temp_r,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::f64(
+                tags.oven_z2.fan_speed,
+                z2_fan,
+                ts,
+                Quality::GOOD,
+            ));
+
+            // 3. KUKA_R01 & KUKA_R02 Spot Welding cells
+            let weld_phase_1 = (t * 1.4).sin();
+            let weld_phase_2 = (t * 1.3 + 1.5).sin();
+            let r01_curr = if running && weld_phase_1 > 0.2 {
+                ((11.4 + weld_phase_1 * 0.85) * 1000.0).round() / 1000.0
+            } else {
+                0.2
+            };
+            let r01_volt = if running && weld_phase_1 > 0.2 {
+                ((24.1 + (t * 2.1).cos() * 0.4) * 1000.0).round() / 1000.0
+            } else {
+                1.1
+            };
+            let r01_cycle = ((3.8 + (t * 0.3).sin() * 0.18) * 1000.0).round() / 1000.0;
+            if running && step % 8 == 0 {
+                r01_spots += 1;
+            }
+
+            writes.push(TagWrite::f64(
+                tags.weld_r01.weld_current,
+                r01_curr,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::f64(
+                tags.weld_r01.weld_voltage,
+                r01_volt,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::f64(
+                tags.weld_r01.cycle_time,
+                r01_cycle,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::i64(
+                tags.weld_r01.spot_count,
+                r01_spots,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::i64(
+                tags.weld_r01.status,
+                if running { 1 } else { 0 },
+                ts,
+                Quality::GOOD,
+            ));
+
+            let r02_curr = if running && weld_phase_2 > 0.2 {
+                ((11.1 + weld_phase_2 * 0.75) * 1000.0).round() / 1000.0
+            } else {
+                0.2
+            };
+            let r02_volt = if running && weld_phase_2 > 0.2 {
+                ((23.8 + (t * 1.9).sin() * 0.35) * 1000.0).round() / 1000.0
+            } else {
+                1.0
+            };
+            let r02_cycle = ((4.0 + (t * 0.25 + 0.5).cos() * 0.2) * 1000.0).round() / 1000.0;
+            if running && step % 9 == 0 {
+                r02_spots += 1;
+            }
+
+            writes.push(TagWrite::f64(
+                tags.weld_r02.weld_current,
+                r02_curr,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::f64(
+                tags.weld_r02.weld_voltage,
+                r02_volt,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::f64(
+                tags.weld_r02.cycle_time,
+                r02_cycle,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::i64(
+                tags.weld_r02.spot_count,
+                r02_spots,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::i64(
+                tags.weld_r02.status,
+                if running { 1 } else { 0 },
+                ts,
+                Quality::GOOD,
+            ));
+
+            // 4. Conveyor StatusWord (bit0=ready, bit1=running, bit2=warning_pulse) & ModeCode
+            let status_word = if running {
+                0b0011 | if step % 6 == 0 { 0b0100 } else { 0 }
+            } else {
+                0b0100
+            };
+            let mode_code = if estop_tripped {
+                2i64
+            } else if running {
+                1i64
+            } else {
+                0i64
+            };
+            writes.push(TagWrite::i64(
+                tags.conveyor_status_word,
+                status_word,
+                ts,
+                Quality::GOOD,
+            ));
+            writes.push(TagWrite::i64(
+                tags.conveyor_mode_code,
+                mode_code,
+                ts,
+                Quality::GOOD,
+            ));
+
+            tag_engine.write_batch(&writes);
+
+            // 5. Update JSON-encoded sensor payload tag (triggers json_path derived rules!)
+            let json_payload = format!(
+                r#"{{"device":"OVEN_Z1","readings":{{"temp":{z1_temp_r:.4},"fan_rpm":{z1_fan:.2},"ok":{}}},"channels":[{{"id":0,"value":{z1_valve:.4}}}]}}"#,
+                if running { "true" } else { "false" }
+            );
+            let _ = tag_engine.write_string(
+                tags.oven_z1.sensor_json,
+                Arc::from(json_payload),
+                ts,
+                Quality::GOOD,
+            );
+
+            sim_status.polls = step;
+            sim_status.last_poll_ms = Some(Utc::now().timestamp_millis());
+            state.upsert_driver_status(sim_status.clone());
+        }
+    })
+}
+
+/// Start the runnable headless SureMimi Collector Server and block until Ctrl-C.
+pub fn run_serve(cfg: ServeConfig) -> Result<()> {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,tower_http=warn")),
+        )
+        .try_init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+
+    rt.block_on(async move { run_serve_async(cfg).await })
+}
+
+async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
+    // 0. If running as a managed local sidecar (`--parent-stdin-watchdog`), immediately spawn
+    //    the dedicated OS-thread stdin EOF watchdog before initializing any subsystems.
+    let watchdog_notify = Arc::new(Notify::new());
+    let watchdog_triggered = Arc::new(AtomicBool::new(false));
+    if cfg.parent_stdin_watchdog {
+        spawn_parent_stdin_watchdog(Arc::clone(&watchdog_notify), Arc::clone(&watchdog_triggered));
+    }
+
+    let bind_addr: SocketAddr = cfg
+        .bind
+        .parse()
+        .with_context(|| format!("invalid --bind address `{}`", cfg.bind))?;
+
+    let env_api_token = std::env::var(ENV_API_TOKEN).ok();
+    let api_token = resolve_gan_token(cfg.api_token.as_deref(), env_api_token.as_deref());
+    let allow_anonymous_lan = resolve_bool_flag(cfg.allow_anonymous_lan, ENV_ALLOW_ANONYMOUS_LAN);
+    let read_only = resolve_bool_flag(cfg.read_only, ENV_READ_ONLY);
+    validate_bind_security(bind_addr, api_token.as_deref(), allow_anonymous_lan)?;
+
+    // 1. TagEngine + either YAML project (--config-dir), empty (--no-sim), or built-in workshop simulator
+    let tag_engine = Arc::new(TagEngine::with_capacity(256, 48));
+    let mut loaded_project = None;
+    let mut workshop_tags_opt = None;
+    let (baseline_driver_count, mode_summary) = if let Some(dir) = &cfg.config_dir {
+        let project = load_from_dir(dir)
+            .with_context(|| format!("failed to load YAML project from {}", dir.display()))?;
+        let ids = load_project_into_engine(&project, &tag_engine)?;
+        let enabled_devices = project.devices.iter().filter(|d| d.enabled).count();
+        let summary = format!(
+            "YAML project `{}` ({} enabled devices, {} tags)",
+            project.name,
+            enabled_devices,
+            ids.len()
+        );
+        loaded_project = Some(project);
+        (enabled_devices, summary)
+    } else if cfg.no_sim {
+        (
+            0,
+            "empty TagEngine (--no-sim; dynamic drivers / memory tags / scripts only)".to_string(),
+        )
+    } else {
+        let workshop_tags = Arc::new(bootstrap_workshop_tags(&tag_engine)?);
+        let summary = format!(
+            "built-in workshop simulator ({} tags, {}ms tick)",
+            tag_engine.tag_count(),
+            cfg.sim_interval_ms.max(20)
+        );
+        workshop_tags_opt = Some(workshop_tags);
+        (1, summary)
+    };
+
+    // 2. HistorianPipeline (SDT + segmented CRC32 Disk WAL + configured sink: memory | tdengine | questdb)
+    let mut hist_cfg = HistorianPipelineConfig::new(WalConfig::new(cfg.wal_dir.clone()));
+    hist_cfg.enable_sdt = true;
+    hist_cfg.default_sdt = SdtConfig {
+        comp_dev: 0.15,
+        comp_max_interval_ns: 10_000_000_000,
+        comp_min_interval_ns: 0,
+    };
+    hist_cfg.flush_interval_ms = 200;
+    let wired_hist = start_historian_pipeline(&cfg, hist_cfg)?;
+    let replayed_wal_points = wired_hist.replayed_wal_points;
+    let historian_sink_summary = match &wired_hist.sink_target {
+        Some(target) => format!("{} ({target}; local memory query cache active)", wired_hist.sink_name),
+        None => format!("{} (bounded per-tag in-memory ring)", wired_hist.sink_name),
+    };
+
+    // 3. Bind TCP listener first so NodeIdentity reports the true bound address (even with port 0)
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
+    let actual_addr = listener.local_addr()?;
+
+    let core_url = normalize_non_empty(cfg.core_url.as_deref());
+
+    let identity = NodeIdentity {
+        instance_id: cfg.instance_id.clone(),
+        display_name: cfg.display_name.clone(),
+        role: "SURE_MIMI".to_string(),
+        site: cfg.site.clone(),
+        workshop: cfg.workshop.clone(),
+        bind_addr: actual_addr.to_string(),
+        core_url: core_url.clone(),
+    };
+
+    // 4. Wire CollectorState + Atomic State Store (`mimi-state.json`) + Restore Persisted State
+    let state_path = cfg.wal_dir.join("mimi-state.json");
+    let state_store = Arc::new(MimiStateStore::new(state_path.clone()));
+    let state = CollectorState::new(tag_engine.clone())
+        .with_identity(identity)
+        .with_historian(wired_hist.pipeline)
+        .with_history_sink(wired_hist.memory_cache)
+        .with_historian_sink_meta(wired_hist.sink_name, wired_hist.sink_target)
+        .with_state_store(state_store)
+        .with_driver_count(baseline_driver_count)
+        .with_api_token(api_token.clone())
+        .with_read_only(read_only);
+
+    let restore_summary = state.restore_persisted_state().with_context(|| {
+        format!(
+            "failed to restore persisted SureMimi state from {}",
+            state_path.display()
+        )
+    })?;
+    if restore_summary.memory_tags_restored > 0
+        || restore_summary.derived_rules_restored > 0
+        || restore_summary.sync_scopes_restored > 0
+        || restore_summary.drivers_restored > 0
+        || restore_summary.scripts_restored > 0
+        || restore_summary.recovered_from_corrupt
+    {
+        info!(
+            memory_tags = restore_summary.memory_tags_restored,
+            derived_rules = restore_summary.derived_rules_restored,
+            sync_scopes = restore_summary.sync_scopes_restored,
+            drivers = restore_summary.drivers_restored,
+            scripts = restore_summary.scripts_restored,
+            recovered_from_corrupt = restore_summary.recovered_from_corrupt,
+            path = %state_path.display(),
+            "restored persisted SureMimi state"
+        );
+    }
+
+    // 5. Wire live COV Bridge (TagEngine -> Binary WS Hub + DerivedTagEngine + Historian)
+    let cov_bridge = state.spawn_cov_bridge(256);
+
+    // 6. Start southbound drivers (YAML project devices or built-in workshop simulator + persisted dynamic drivers)
+    let mut driver_handles = Vec::new();
+    if let Some(project) = &loaded_project {
+        driver_handles = spawn_project_drivers(project, tag_engine.clone(), &state);
+    } else if let Some(workshop_tags) = workshop_tags_opt {
+        driver_handles.push(spawn_simulation_loop(
+            tag_engine.clone(),
+            workshop_tags,
+            state.clone(),
+            cfg.sim_interval_ms,
+        ));
+    }
+    state.start_dynamic_drivers();
+
+    // 7. Optional resilient non-blocking SureCore Control Plane heartbeat (15s)
+    let heartbeat_handle = core_url.as_ref().map(|url| {
+        state.spawn_core_heartbeat(url.clone(), DEFAULT_HEARTBEAT_INTERVAL)
+    });
+
+    // 8. Optional GAN-style edge-initiated full-duplex outgoing WS tunnel to SureAugen
+    let augen_url = normalize_non_empty(cfg.augen_url.as_deref());
+    let env_gan_token = std::env::var(ENV_GAN_TOKEN).ok();
+    let gan_token = resolve_gan_token(cfg.gan_token.as_deref(), env_gan_token.as_deref());
+    let gan_tag_prefix = normalize_non_empty(cfg.gan_tag_prefix.as_deref());
+
+    let gan_handle = augen_url.as_ref().map(|url| {
+        let mut gan_cfg = GanTunnelConfig::new(url.clone());
+        gan_cfg.gan_token = gan_token.clone();
+        gan_cfg.tag_prefix = gan_tag_prefix.clone();
+        state.spawn_gan_tunnel(gan_cfg)
+    });
+
+    // 8b. Optional Northbound MQTT 3.1.1 / Eclipse Sparkplug B v1.0 Publisher
+    let env_mqtt_url = std::env::var(ENV_MQTT_URL).ok();
+    let mqtt_url = resolve_gan_token(cfg.mqtt_url.as_deref(), env_mqtt_url.as_deref());
+    let mqtt_handle = if let Some(broker_url) = mqtt_url {
+        let fmt_str = resolve_opt_with_env(cfg.mqtt_format.as_deref(), ENV_MQTT_FORMAT, "json");
+        let format = MqttPayloadFormat::parse(&fmt_str).map_err(|e| anyhow::anyhow!(e))?;
+        let env_user = std::env::var(ENV_MQTT_USERNAME).ok();
+        let env_pass = std::env::var(ENV_MQTT_PASSWORD).ok();
+        let env_prefix = std::env::var(ENV_MQTT_TOPIC_PREFIX).ok();
+        let env_group = std::env::var(ENV_MQTT_GROUP_ID).ok();
+        let env_node = std::env::var(ENV_MQTT_NODE_ID).ok();
+        let qos = cfg
+            .mqtt_qos
+            .or_else(|| {
+                std::env::var(ENV_MQTT_QOS)
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u8>().ok())
+            })
+            .unwrap_or(0)
+            .min(1);
+
+        let mut mqtt_cfg = MqttBridgeConfig::new(broker_url);
+        mqtt_cfg.format = format;
+        mqtt_cfg.username = resolve_gan_token(cfg.mqtt_username.as_deref(), env_user.as_deref());
+        mqtt_cfg.password = resolve_gan_token(cfg.mqtt_password.as_deref(), env_pass.as_deref());
+        mqtt_cfg.topic_prefix =
+            resolve_gan_token(cfg.mqtt_topic_prefix.as_deref(), env_prefix.as_deref())
+                .unwrap_or_default();
+        mqtt_cfg.group_id =
+            resolve_gan_token(cfg.mqtt_group_id.as_deref(), env_group.as_deref())
+                .unwrap_or_default();
+        mqtt_cfg.edge_node_id =
+            resolve_gan_token(cfg.mqtt_node_id.as_deref(), env_node.as_deref()).unwrap_or_default();
+        mqtt_cfg.qos = qos;
+
+        Some(state.spawn_mqtt_bridge(mqtt_cfg))
+    } else {
+        None
+    };
+
+    // 9. Start Managed Python 3.11+ Sidecar Script Worker (unless `--disable-python-worker`)
+    let loopback_host = if actual_addr.ip().is_ipv6() {
+        if actual_addr.ip().is_unspecified() {
+            "[::1]".to_string()
+        } else {
+            format!("[{}]", actual_addr.ip())
+        }
+    } else if actual_addr.ip().is_unspecified() {
+        "127.0.0.1".to_string()
+    } else {
+        actual_addr.ip().to_string()
+    };
+    let worker_http_url = format!("http://{loopback_host}:{}", actual_addr.port());
+    state.start_python_worker(
+        worker_http_url,
+        PythonWorkerConfig {
+            python_bin: cfg.python_bin.clone(),
+            disabled: cfg.disable_python_worker,
+            sdk_dir: None,
+        },
+    );
+
+    let app = build_router(state.clone());
+
+    println!("==================================================================");
+    println!(
+        "  SureMimi (烁耳) Collector Server  (v{})",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("==================================================================");
+    println!(
+        "  Node Identity   : {} ({})  [{} / {}]",
+        cfg.instance_id, cfg.display_name, cfg.site, cfg.workshop
+    );
+    let security_summary = match (api_token.is_some(), bind_addr.ip().is_loopback(), read_only) {
+        (true, _, true) => "API token enforced (Bearer / X-API-Key) + READ-ONLY (PLC writes blocked)",
+        (true, _, false) => "API token enforced (Bearer / X-API-Key)",
+        (false, true, true) => "loopback-only (anonymous) + READ-ONLY (PLC writes blocked)",
+        (false, true, false) => "loopback-only (anonymous)",
+        (false, false, true) => "ANONYMOUS LAN (--allow-anonymous-lan) + READ-ONLY",
+        (false, false, false) => "ANONYMOUS LAN (--allow-anonymous-lan)",
+    };
+    println!("  API Security    : {security_summary}");
+    println!("  HTTP REST API   : http://{actual_addr}");
+    println!("  Binary WS Feed  : ws://{actual_addr}/ws/v1/tags  (8B SA + 23B/Δ)");
+    println!("  Instance / Hlth : http://{actual_addr}/api/v1/instance  |  /health  |  /api/v1/metrics  |  /metrics");
+    println!("  Drivers / Write : http://{actual_addr}/api/v1/drivers  |  POST /api/v1/tags/write");
+    println!("  Memory Tags API : http://{actual_addr}/api/v1/memory-tags");
+    println!("  Derived Tags API: http://{actual_addr}/api/v1/derived-tags  (preview: /preview)");
+    println!("  Scripts API     : http://{actual_addr}/api/v1/scripts  (worker: /worker/status)");
+    println!("  Historian API   : http://{actual_addr}/api/v1/historian/stats  |  /query");
+    println!("  Sync Receiver   : POST /api/v1/sync/apply  |  GET /api/v1/sync/status");
+    if let Some(url) = &core_url {
+        println!(
+            "  Core Heartbeat  : {}/api/v1/platform/instances/heartbeat (every {}s)",
+            url.trim_end_matches('/'),
+            DEFAULT_HEARTBEAT_INTERVAL.as_secs()
+        );
+    }
+    if let Some(gan_st) = state.gan_tunnel_status() {
+        let prefix_disp = gan_tag_prefix
+            .as_deref()
+            .map(|p| format!(" [prefix: {p}]"))
+            .unwrap_or_default();
+        println!(
+            "  GAN Tunnel      : {}{}  (fp: {}..)",
+            gan_st.augen_url,
+            prefix_disp,
+            &gan_st.fingerprint[..12.min(gan_st.fingerprint.len())]
+        );
+    }
+    if let Some(mqtt_st) = state.mqtt_bridge_status() {
+        println!(
+            "  MQTT Northbound : {}  [format: {} | topics: {}]",
+            mqtt_st.broker_url, mqtt_st.format, mqtt_st.topic_root
+        );
+    }
+    println!("------------------------------------------------------------------");
+    println!("  Source Mode     : {mode_summary}");
+    println!("  Historian Sink  : {historian_sink_summary}");
+    println!(
+        "  Disk WAL Path   : {} (replayed {} points)",
+        cfg.wal_dir.display(),
+        replayed_wal_points
+    );
+    println!(
+        "  State Store     : {} (restored {} mem / {} derived / {} sync / {} drivers / {} scripts{})",
+        state_path.display(),
+        restore_summary.memory_tags_restored,
+        restore_summary.derived_rules_restored,
+        restore_summary.sync_scopes_restored,
+        restore_summary.drivers_restored,
+        restore_summary.scripts_restored,
+        if restore_summary.recovered_from_corrupt {
+            ", recovered from corrupt file"
+        } else {
+            ""
+        }
+    );
+    if cfg.parent_stdin_watchdog {
+        println!("  Sidecar Watchdog: parent stdin EOF enabled (700ms failsafe)");
+    }
+    println!("==================================================================");
+    let _ = std::io::stdout().flush();
+
+    let listener = listener.tap_io(|tcp_stream| {
+        let _ = tcp_stream.set_nodelay(true);
+    });
+    let shutdown_state = state.clone();
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let wait_watchdog = async {
+            let notified = watchdog_notify.notified();
+            if watchdog_triggered.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        };
+
+        #[cfg(unix)]
+        {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    tokio::select! {
+                        res = tokio::signal::ctrl_c() => {
+                            if let Err(err) = res {
+                                warn!(%err, "failed to listen for Ctrl-C");
+                            }
+                        }
+                        _ = sigterm.recv() => {}
+                        _ = wait_watchdog => {}
+                    }
+                }
+                Err(_) => {
+                    tokio::select! {
+                        res = tokio::signal::ctrl_c() => {
+                            if let Err(err) = res {
+                                warn!(%err, "failed to listen for Ctrl-C");
+                            }
+                        }
+                        _ = wait_watchdog => {}
+                    }
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                res = tokio::signal::ctrl_c() => {
+                    if let Err(err) = res {
+                        warn!(%err, "failed to listen for Ctrl-C");
+                    }
+                }
+                _ = wait_watchdog => {}
+            }
+        }
+        // Close child Python worker immediately so open `/ws/v1/worker` WS closes cleanly
+        // and `axum::serve` returns promptly without waiting for the 700ms hard failsafe.
+        shutdown_state.shutdown_python_worker().await;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            info!("shutdown signal received, stopping SureMimi Collector...");
+        }));
+    });
+
+    server.await.context("collector HTTP server exited with error")?;
+    state.persist_state();
+    state.shutdown_python_worker().await;
+    state.shutdown_dynamic_drivers().await;
+    if let Some(h) = heartbeat_handle {
+        h.abort();
+    }
+    if let Some(h) = gan_handle {
+        h.abort();
+    }
+    if let Some(h) = mqtt_handle {
+        h.abort();
+    }
+    for h in driver_handles {
+        h.abort();
+    }
+    cov_bridge.abort();
+    if let Some(hist) = &state.historian {
+        if let Err(err) = hist.flush_sdt() {
+            warn!(%err, "failed to flush Historian SDT tails during shutdown");
+        }
+        if let Err(err) = hist.wait_until_drained(Duration::from_millis(200)).await {
+            warn!(%err, "Historian WAL drain did not finish within shutdown grace window");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_gan_token_prefers_cli_and_falls_back_to_env() {
+        assert_eq!(
+            resolve_gan_token(Some("  cli-secret  "), Some("env-secret")),
+            Some("cli-secret".to_string())
+        );
+        assert_eq!(
+            resolve_gan_token(Some("   "), Some("  env-secret  ")),
+            Some("env-secret".to_string())
+        );
+        assert_eq!(
+            resolve_gan_token(None, Some("env-test-secret")),
+            Some("env-test-secret".to_string())
+        );
+        assert_eq!(resolve_gan_token(None, Some("   ")), None);
+        assert_eq!(resolve_gan_token(None, None), None);
+    }
+
+    fn base_serve_config(wal_dir: PathBuf) -> ServeConfig {
+        ServeConfig {
+            bind: "127.0.0.1:0".to_string(),
+            instance_id: "test-mimi".to_string(),
+            display_name: "Test Mimi".to_string(),
+            site: "Plant-A".to_string(),
+            workshop: "General".to_string(),
+            core_url: None,
+            augen_url: None,
+            gan_token: None,
+            gan_tag_prefix: None,
+            mqtt_url: None,
+            mqtt_format: None,
+            mqtt_topic_prefix: None,
+            mqtt_group_id: None,
+            mqtt_node_id: None,
+            mqtt_username: None,
+            mqtt_password: None,
+            mqtt_qos: None,
+            sim_interval_ms: 250,
+            wal_dir,
+            historian_sink: None,
+            tdengine_url: None,
+            tdengine_db: None,
+            tdengine_supertable: None,
+            tdengine_user: None,
+            tdengine_pass: None,
+            questdb_url: None,
+            questdb_token: None,
+            questdb_measurement: None,
+            influxdb_url: None,
+            influxdb_org: None,
+            influxdb_bucket: None,
+            influxdb_token: None,
+            influxdb_measurement: None,
+            config_dir: None,
+            python_bin: None,
+            disable_python_worker: true,
+            no_sim: true,
+            api_token: None,
+            allow_anonymous_lan: false,
+            read_only: false,
+            parent_stdin_watchdog: false,
+        }
+    }
+
+    #[test]
+    fn validate_bind_security_enforces_lan_auth_policy() {
+        let loopback: SocketAddr = "127.0.0.1:8091".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:8091".parse().unwrap();
+        let lan: SocketAddr = "0.0.0.0:8091".parse().unwrap();
+
+        // Loopback is always permitted without token
+        assert!(validate_bind_security(loopback, None, false).is_ok());
+        assert!(validate_bind_security(loopback_v6, None, false).is_ok());
+
+        // Non-loopback without token & without explicit override must fail
+        assert!(validate_bind_security(lan, None, false).is_err());
+
+        // Non-loopback with API token or explicit override succeeds
+        assert!(validate_bind_security(lan, Some("s3cr3t"), false).is_ok());
+        assert!(validate_bind_security(lan, None, true).is_ok());
+    }
+
+    #[test]
+    fn questdb_url_parser_supports_http_and_tcp_transports() {
+        let (t1, d1) = parse_questdb_transport("http://10.10.10.20:9000").unwrap();
+        assert_eq!(d1, "http://10.10.10.20:9000/write");
+        assert!(matches!(
+            t1,
+            QuestDbTransport::Http { ref url, .. } if url == "http://10.10.10.20:9000/write"
+        ));
+
+        let (t2, d2) = parse_questdb_transport("https://tsdb.local/api/write").unwrap();
+        assert_eq!(d2, "https://tsdb.local/api/write");
+        assert!(matches!(t2, QuestDbTransport::Http { .. }));
+
+        let (t3, d3) = parse_questdb_transport("tcp://10.10.10.20:9009").unwrap();
+        assert_eq!(d3, "tcp://10.10.10.20:9009");
+        assert!(matches!(
+            t3,
+            QuestDbTransport::Tcp { ref addr } if addr == "10.10.10.20:9009"
+        ));
+
+        assert!(parse_questdb_transport("ftp://10.10.10.20:21").is_err());
+    }
+
+    #[tokio::test]
+    async fn historian_sink_wiring_delivers_to_tdengine_and_questdb_mock_servers() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::Mutex;
+        use suremimi_core_types::TagValue;
+        use suremimi_historian::HistoryPoint;
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, Option<String>, String)>::new()));
+        let cap_td_root = Arc::clone(&captured);
+        let cap_td = Arc::clone(&captured);
+        let cap_qdb = Arc::clone(&captured);
+        let cap_influx = Arc::clone(&captured);
+        let mock_app = Router::new()
+            .route(
+                "/rest/sql",
+                post(move |body: String| {
+                    let cap = Arc::clone(&cap_td_root);
+                    async move {
+                        cap.lock().unwrap().push(("/rest/sql".into(), None, body));
+                        r#"{"code":0,"column_meta":[],"data":[],"rows":0}"#
+                    }
+                }),
+            )
+            .route(
+                "/rest/sql/{db}",
+                post(move |body: String| {
+                    let cap = Arc::clone(&cap_td);
+                    async move {
+                        cap.lock().unwrap().push(("/rest/sql/db".into(), None, body));
+                        r#"{"code":0,"column_meta":[],"data":[],"rows":1}"#
+                    }
+                }),
+            )
+            .route(
+                "/write",
+                post(move |headers: axum::http::HeaderMap, body: String| {
+                    let cap = Arc::clone(&cap_qdb);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap.lock().unwrap().push(("/write".into(), auth, body));
+                        ""
+                    }
+                }),
+            )
+            .route(
+                "/api/v2/write",
+                post(move |headers: axum::http::HeaderMap, body: String| {
+                    let cap = Arc::clone(&cap_influx);
+                    async move {
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        cap.lock()
+                            .unwrap()
+                            .push(("/api/v2/write".into(), auth, body));
+                        axum::http::StatusCode::NO_CONTENT
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        // 1. TDengine sink wiring
+        let td_dir = std::env::temp_dir().join(format!(
+            "suremimi-td-wire-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut td_cfg = base_serve_config(td_dir.clone());
+        td_cfg.historian_sink = Some("tdengine".to_string());
+        td_cfg.tdengine_url = Some(format!("http://{addr}"));
+        td_cfg.tdengine_db = Some("factory_hist".to_string());
+
+        let mut hcfg = HistorianPipelineConfig::new(WalConfig::new(td_dir.clone()));
+        hcfg.enable_sdt = false;
+        hcfg.flush_interval_ms = 20;
+        let wired_td = start_historian_pipeline(&td_cfg, hcfg).unwrap();
+        assert_eq!(wired_td.sink_name, "tdengine");
+        assert_eq!(
+            wired_td.sink_target.as_deref(),
+            Some(format!("http://{addr}/factory_hist").as_str())
+        );
+        wired_td
+            .pipeline
+            .ingest(HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Oven/Temp",
+                TagValue::F64(185.5),
+                1_700_000_000_000_000_000,
+                Quality::GOOD,
+            ))
+            .unwrap();
+        wired_td
+            .pipeline
+            .wait_until_drained(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            wired_td
+                .memory_cache
+                .query("Plant/Oven/Temp", None, None, 10)
+                .len(),
+            1
+        );
+
+        // 2. QuestDB sink wiring
+        let qdb_dir = std::env::temp_dir().join(format!(
+            "suremimi-qdb-wire-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut qdb_cfg = base_serve_config(qdb_dir.clone());
+        qdb_cfg.historian_sink = Some("questdb".to_string());
+        qdb_cfg.questdb_url = Some(format!("http://{addr}"));
+        qdb_cfg.questdb_token = Some("qdb-secret".to_string());
+
+        let mut hcfg2 = HistorianPipelineConfig::new(WalConfig::new(qdb_dir.clone()));
+        hcfg2.enable_sdt = false;
+        hcfg2.flush_interval_ms = 20;
+        let wired_qdb = start_historian_pipeline(&qdb_cfg, hcfg2).unwrap();
+        assert_eq!(wired_qdb.sink_name, "questdb");
+        assert_eq!(
+            wired_qdb.sink_target.as_deref(),
+            Some(format!("http://{addr}/write").as_str())
+        );
+        wired_qdb
+            .pipeline
+            .ingest(HistoryPoint::new(
+                TagId::new(2),
+                "Plant/Weld/Current",
+                TagValue::F64(11.4),
+                1_700_000_000_000_000_000,
+                Quality::GOOD,
+            ))
+            .unwrap();
+        wired_qdb
+            .pipeline
+            .wait_until_drained(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            wired_qdb
+                .memory_cache
+                .query("Plant/Weld/Current", None, None, 10)
+                .len(),
+            1
+        );
+
+        // 3. InfluxDB v2 sink wiring
+        let influx_dir = std::env::temp_dir().join(format!(
+            "suremimi-influx-wire-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mut influx_cfg = base_serve_config(influx_dir.clone());
+        influx_cfg.historian_sink = Some("influxdb".to_string());
+        influx_cfg.influxdb_url = Some(format!("http://{addr}"));
+        influx_cfg.influxdb_org = Some("plant-org".to_string());
+        influx_cfg.influxdb_bucket = Some("paint-bucket".to_string());
+        influx_cfg.influxdb_token = Some("influx-token-xyz".to_string());
+
+        let mut hcfg3 = HistorianPipelineConfig::new(WalConfig::new(influx_dir.clone()));
+        hcfg3.enable_sdt = false;
+        hcfg3.flush_interval_ms = 20;
+        let wired_influx = start_historian_pipeline(&influx_cfg, hcfg3).unwrap();
+        assert_eq!(wired_influx.sink_name, "influxdb");
+        wired_influx
+            .pipeline
+            .ingest(HistoryPoint::new(
+                TagId::new(3),
+                "Plant/Energy/PowerKW",
+                TagValue::F64(412.8),
+                1_700_000_000_000_000_000,
+                Quality::GOOD,
+            ))
+            .unwrap();
+        wired_influx
+            .pipeline
+            .wait_until_drained(Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_eq!(
+            wired_influx
+                .memory_cache
+                .query("Plant/Energy/PowerKW", None, None, 10)
+                .len(),
+            1
+        );
+
+        let reqs = captured.lock().unwrap().clone();
+        // TDengine auto-DDL (CREATE DATABASE + CREATE STABLE) + INSERT INTO
+        assert!(reqs
+            .iter()
+            .any(|(p, _, b)| p == "/rest/sql" && b.contains("CREATE DATABASE IF NOT EXISTS")));
+        assert!(reqs
+            .iter()
+            .any(|(p, _, b)| p == "/rest/sql/db" && b.contains("CREATE STABLE IF NOT EXISTS")));
+        assert!(reqs
+            .iter()
+            .any(|(p, _, b)| p == "/rest/sql/db" && b.contains("INSERT INTO")));
+        // QuestDB HTTP ILP with Bearer auth
+        assert!(reqs.iter().any(|(p, auth, b)| {
+            p == "/write"
+                && auth.as_deref() == Some("Bearer qdb-secret")
+                && b.contains("suremimi_telemetry")
+                && b.contains("Plant/Weld/Current")
+        }));
+        // InfluxDB v2 /api/v2/write with Token auth
+        assert!(reqs.iter().any(|(p, auth, b)| {
+            p == "/api/v2/write"
+                && auth.as_deref() == Some("Token influx-token-xyz")
+                && b.contains("suremimi_telemetry")
+                && b.contains("Plant/Energy/PowerKW")
+        }));
+
+        // 4. Invalid sink is cleanly rejected
+        let mut bad_cfg = base_serve_config(td_dir.clone());
+        bad_cfg.historian_sink = Some("unsupported_db".to_string());
+        assert!(start_historian_pipeline(
+            &bad_cfg,
+            HistorianPipelineConfig::new(WalConfig::new(td_dir.clone()))
+        )
+        .is_err());
+
+        drop(wired_td);
+        drop(wired_qdb);
+        drop(wired_influx);
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&td_dir);
+        let _ = std::fs::remove_dir_all(&qdb_dir);
+        let _ = std::fs::remove_dir_all(&influx_dir);
+    }
+}

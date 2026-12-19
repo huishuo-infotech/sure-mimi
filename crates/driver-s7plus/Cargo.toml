@@ -1,0 +1,23 @@
+[package]
+name = "suremimi-driver-s7plus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Siemens S7CommPlus (S7-1200/S7-1500) southbound industrial driver for SureMimi"
+
+[dependencies]
+suremimi-core-types.workspace = true
+suremimi-driver-sdk.workspace = true
+s7commplus-rs.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+bytes = "1"

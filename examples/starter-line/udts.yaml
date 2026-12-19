@@ -1,0 +1,66 @@
+# Reusable User-Defined Type (UDT) equipment templates.
+# Placeholders `{{param}}` are expanded per entry in `instances.yaml`.
+
+- name: "WeldRobot"
+  description: "6-axis spot welding robot telemetry template (S7CommPlus symbolic)"
+  parameters:
+    - "db"
+  members:
+    - name: "Current"
+      data_type: "f64"
+      unit: "A"
+      deadband_mode: "absolute"
+      deadband_value: 0.2
+      scan_class: "fast_100ms"
+      source_address_template: "sym:DB_{{db}}.WeldCurrent"
+      writable: false
+      history_enabled: true
+    - name: "Voltage"
+      data_type: "f64"
+      unit: "V"
+      deadband_mode: "absolute"
+      deadband_value: 0.1
+      scan_class: "fast_100ms"
+      source_address_template: "sym:DB_{{db}}.WeldVoltage"
+      writable: false
+      history_enabled: true
+    - name: "CycleDone"
+      data_type: "bool"
+      deadband_mode: "none"
+      deadband_value: 0.0
+      scan_class: "fast_100ms"
+      source_address_template: "sym:DB_{{db}}.CycleDone"
+      writable: false
+      history_enabled: true
+    - name: "FaultCode"
+      data_type: "i32"
+      deadband_mode: "none"
+      deadband_value: 0.0
+      scan_class: "default_1000ms"
+      source_address_template: "sym:DB_{{db}}.FaultCode"
+      writable: false
+      history_enabled: true
+
+- name: "OvenZone"
+  description: "Paint curing oven heating zone (OPC UA)"
+  parameters:
+    - "zone"
+  members:
+    - name: "ActTemp"
+      data_type: "f64"
+      unit: "°C"
+      deadband_mode: "absolute"
+      deadband_value: 0.1
+      scan_class: "fast_100ms"
+      source_address_template: "ns=2;s=Oven.Zone{{zone}}.ActTemp"
+      writable: false
+      history_enabled: true
+    - name: "Setpoint"
+      data_type: "f64"
+      unit: "°C"
+      deadband_mode: "none"
+      deadband_value: 0.0
+      scan_class: "default_1000ms"
+      source_address_template: "ns=2;s=Oven.Zone{{zone}}.Setpoint"
+      writable: true
+      history_enabled: true

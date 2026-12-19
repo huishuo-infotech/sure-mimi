@@ -1,0 +1,26 @@
+# Concrete UNS instances expanded from `udts.yaml`.
+# All parameter values must be YAML strings.
+
+- base_path: "Plant/Weld/Line01/St01/Rob01"
+  udt_name: "WeldRobot"
+  device: "PLC_WELD_L1"
+  parameters:
+    db: "101"
+
+- base_path: "Plant/Weld/Line01/St01/Rob02"
+  udt_name: "WeldRobot"
+  device: "PLC_WELD_L1"
+  parameters:
+    db: "102"
+
+- base_path: "Plant/Paint/Oven/Zone1"
+  udt_name: "OvenZone"
+  device: "OPCUA_PAINT_01"
+  parameters:
+    zone: "1"
+
+- base_path: "Plant/Paint/Oven/Zone2"
+  udt_name: "OvenZone"
+  device: "OPCUA_PAINT_01"
+  parameters:
+    zone: "2"

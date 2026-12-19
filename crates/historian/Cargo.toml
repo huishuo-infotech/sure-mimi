@@ -1,0 +1,20 @@
+[package]
+name = "suremimi-historian"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Edge Historian pipeline for SureMimi with Swinging Door Trending (SDT), segmented CRC32 Disk WAL, and TDengine/QuestDB sinks"
+
+[dependencies]
+suremimi-core-types.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+crc32fast.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true

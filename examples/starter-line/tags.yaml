@@ -1,0 +1,46 @@
+# Standalone physical tags, YAML-declared Rhai derived tags, and seeded virtual tags.
+
+- path: "Plant/Energy/MainIncomer/PowerKW"
+  data_type: "f64"
+  unit: "kW"
+  deadband_mode: "percent"
+  deadband_value: 0.5
+  scan_class: "default_1000ms"
+  device: "MODBUS_POWER_01"
+  source_address: "hr:100:f32"
+  expression: "x * 0.001"
+  writable: false
+  history_enabled: true
+
+- path: "Plant/Energy/MainIncomer/MainBreakerCmd"
+  data_type: "bool"
+  deadband_mode: "none"
+  deadband_value: 0.0
+  scan_class: "default_1000ms"
+  device: "MODBUS_POWER_01"
+  source_address: "co:0:bool"
+  writable: true
+  history_enabled: true
+
+# Seeded virtual tag (no device): can be written via API / Python scripts
+- path: "Virtual/Paint/Oven/Zone1/SimulatedTempC"
+  data_type: "f64"
+  unit: "°C"
+  deadband_mode: "none"
+  deadband_value: 0.0
+  scan_class: "default_1000ms"
+  writable: true
+  history_enabled: true
+  initial_value: 185.0
+
+# YAML-declared Rhai derived tag (`device` omitted, `source_address` = source UNS tag path)
+- path: "Virtual/Paint/Oven/Zone1/SimulatedTempF"
+  data_type: "f64"
+  unit: "°F"
+  deadband_mode: "absolute"
+  deadband_value: 0.1
+  scan_class: "default_1000ms"
+  source_address: "Virtual/Paint/Oven/Zone1/SimulatedTempC"
+  expression: "x * 1.8 + 32.0"
+  writable: false
+  history_enabled: true

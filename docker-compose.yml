@@ -1,0 +1,109 @@
+# =============================================================================
+# SureMimi (烁耳) Quick-Start Docker Compose Stack
+# =============================================================================
+# 1. Core edge gateway only (built-in workshop simulator + Prometheus /metrics):
+#      docker compose up --build
+#
+# 2. Enable optional northbound / historian profiles:
+#      docker compose --profile questdb up
+#      docker compose --profile tdengine up
+#      docker compose --profile influxdb up
+#      docker compose --profile mqtt up
+#      docker compose --profile prometheus up
+# =============================================================================
+
+services:
+  suremimi:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: suremimi
+    ports:
+      - "8091:8091"
+    environment:
+      # Change this token before deploying on a shared factory network!
+      SUREMIMI_API_TOKEN: ${SUREMIMI_API_TOKEN:-dev-suremimi-token}
+      SUREMIMI_HISTORIAN_SINK: ${SUREMIMI_HISTORIAN_SINK:-memory}
+      SUREMIMI_QUESTDB_URL: ${SUREMIMI_QUESTDB_URL:-http://questdb:9000/write}
+      SUREMIMI_TDENGINE_URL: ${SUREMIMI_TDENGINE_URL:-http://tdengine:6041}
+      SUREMIMI_TDENGINE_DB: ${SUREMIMI_TDENGINE_DB:-suremimi}
+      SUREMIMI_INFLUXDB_URL: ${SUREMIMI_INFLUXDB_URL:-http://influxdb:8086}
+      SUREMIMI_INFLUXDB_ORG: ${SUREMIMI_INFLUXDB_ORG:-suremimi}
+      SUREMIMI_INFLUXDB_BUCKET: ${SUREMIMI_INFLUXDB_BUCKET:-telemetry}
+      SUREMIMI_INFLUXDB_TOKEN: ${SUREMIMI_INFLUXDB_TOKEN:-dev-influx-token}
+      # Uncomment or pass via `.env` to enable northbound MQTT / Sparkplug B:
+      # SUREMIMI_MQTT_URL: mqtt://mosquitto:1883
+      # SUREMIMI_MQTT_FORMAT: sparkplug_b
+      # SUREMIMI_MQTT_GROUP_ID: PlantA
+      # SUREMIMI_MQTT_NODE_ID: mimi-edge-01
+    volumes:
+      - suremimi_data:/data
+      # To run your own declarative YAML project, uncomment below and add `--config-dir /config`:
+      # - ./examples/starter-line:/config:ro
+    restart: unless-stopped
+
+  questdb:
+    image: questdb/questdb:8.2.3
+    profiles: ["questdb"]
+    ports:
+      - "9000:9000"
+      - "9009:9009"
+    volumes:
+      - questdb_data:/var/lib/questdb
+
+  tdengine:
+    image: tdengine/tdengine:3.3.5.0
+    profiles: ["tdengine"]
+    ports:
+      - "6041:6041"
+    volumes:
+      - tdengine_data:/var/lib/taos
+
+  influxdb:
+    image: influxdb:2.7-alpine
+    profiles: ["influxdb"]
+    ports:
+      - "8086:8086"
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: admin
+      DOCKER_INFLUXDB_INIT_PASSWORD: changeme123
+      DOCKER_INFLUXDB_INIT_ORG: suremimi
+      DOCKER_INFLUXDB_INIT_BUCKET: telemetry
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: dev-influx-token
+    volumes:
+      - influxdb_data:/var/lib/influxdb2
+
+  mosquitto:
+    image: eclipse-mosquitto:2
+    profiles: ["mqtt"]
+    ports:
+      - "1883:1883"
+    command: ["sh", "-c", "printf 'listener 1883\nallow_anonymous true\n' > /tmp/m.conf && exec mosquitto -c /tmp/m.conf"]
+
+  prometheus:
+    image: prom/prometheus:v3.2.1
+    profiles: ["prometheus"]
+    ports:
+      - "9090:9090"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        cat <<'EOF' > /tmp/prometheus.yml
+        global:
+          scrape_interval: 5s
+        scrape_configs:
+          - job_name: suremimi
+            authorization:
+              credentials: ${SUREMIMI_API_TOKEN:-dev-suremimi-token}
+            static_configs:
+              - targets: ['suremimi:8091']
+        EOF
+        exec /bin/prometheus --config.file=/tmp/prometheus.yml
+
+volumes:
+  suremimi_data:
+  questdb_data:
+  tdengine_data:
+  influxdb_data:
