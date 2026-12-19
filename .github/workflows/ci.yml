@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  rust-and-python:
+    name: Rust Workspace, Starter YAML & Python SDK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+      - name: Validate starter YAML project
+        run: cargo run -p suremimi-cli -- config validate examples/starter-line
+      - name: Run Python SDK unit tests
+        run: PYTHONPATH=python/sdk python3 -m unittest discover -s python/sdk/tests -p "test_sdk.py" -v
