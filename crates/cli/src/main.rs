@@ -47,16 +47,16 @@ enum Commands {
         /// Optional SureCore Control Plane base URL for 15s resilient node heartbeats
         #[arg(long)]
         core_url: Option<String>,
-        /// Optional SureAugen GAN WebSocket/HTTP URL for edge-initiated full-duplex reverse tunnel
-        #[arg(long)]
-        augen_url: Option<String>,
+        /// Optional SureAugen GAN WebSocket/HTTP URL(s) for edge-initiated full-duplex reverse tunnel (comma-separated or repeated for Dual-Homed HA)
+        #[arg(long, value_delimiter = ',')]
+        augen_url: Vec<String>,
         /// Optional pre-shared GAN authentication token (`X-GAN-Token` / `Authorization: Bearer`)
         #[arg(long)]
         gan_token: Option<String>,
         /// Optional UNS tag prefix advertised to SureAugen over the GAN tunnel
         #[arg(long)]
         gan_tag_prefix: Option<String>,
-        /// Optional northbound MQTT broker URL (e.g. `mqtt://127.0.0.1:1883`; env `SUREMIMI_MQTT_URL`)
+        /// Optional northbound MQTT broker URL (e.g. `mqtt://127.0.0.1:1883` or `mqtts://broker:8883`; env `SUREMIMI_MQTT_URL`)
         #[arg(long)]
         mqtt_url: Option<String>,
         /// Northbound MQTT payload format (`json` | `sparkplug_b`; env `SUREMIMI_MQTT_FORMAT`)
@@ -80,13 +80,25 @@ enum Commands {
         /// MQTT publish QoS (`0` or `1`; env `SUREMIMI_MQTT_QOS`)
         #[arg(long)]
         mqtt_qos: Option<u8>,
+        /// Optional custom CA PEM certificate path for `mqtts://` TLS verification (env `SUREMIMI_MQTT_CA_CERT`)
+        #[arg(long)]
+        mqtt_ca_cert: Option<String>,
+        /// Allow self-signed TLS certificates on isolated LAN MQTT brokers (env `SUREMIMI_MQTT_INSECURE_TLS`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        mqtt_insecure_tls: Option<bool>,
+        /// Opt-in Sparkplug B `NCMD`/`DCMD` write-back into SureMimi tags/PLCs (env `SUREMIMI_MQTT_ALLOW_WRITE_BACK`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        mqtt_allow_write_back: Option<bool>,
         /// Live workshop telemetry simulation tick interval in milliseconds (default `250`)
         #[arg(long)]
         sim_interval_ms: Option<u64>,
         /// Directory for Historian Disk WAL segments and checkpoints (default `./.suremimi-wal`)
         #[arg(long)]
         wal_dir: Option<PathBuf>,
-        /// Historian sink backend (`memory` | `tdengine` | `questdb` | `influxdb`; env `SUREMIMI_HISTORIAN_SINK`)
+        /// Maximum total bytes retained across all Disk WAL segments (`0` = unlimited; default 1 GiB; env `SUREMIMI_WAL_MAX_TOTAL_BYTES`)
+        #[arg(long)]
+        wal_max_total_bytes: Option<u64>,
+        /// Historian sink backend (`memory` | `tdengine` | `questdb` | `influxdb` | `clickhouse`; env `SUREMIMI_HISTORIAN_SINK`)
         #[arg(long)]
         historian_sink: Option<String>,
         /// TDengine v3 REST SQL base URL (e.g. `http://127.0.0.1:6041`; env `SUREMIMI_TDENGINE_URL`)
@@ -128,6 +140,27 @@ enum Commands {
         /// InfluxDB measurement name (default `suremimi_telemetry`; env `SUREMIMI_INFLUXDB_MEASUREMENT`)
         #[arg(long)]
         influxdb_measurement: Option<String>,
+        /// ClickHouse HTTP base URL (e.g. `http://127.0.0.1:8123`; env `SUREMIMI_CLICKHOUSE_URL`)
+        #[arg(long)]
+        clickhouse_url: Option<String>,
+        /// ClickHouse database name (default `default`; env `SUREMIMI_CLICKHOUSE_DB`)
+        #[arg(long)]
+        clickhouse_db: Option<String>,
+        /// ClickHouse table name (default `suremimi_telemetry`; env `SUREMIMI_CLICKHOUSE_TABLE`)
+        #[arg(long)]
+        clickhouse_table: Option<String>,
+        /// ClickHouse HTTP username (default `default`; env `SUREMIMI_CLICKHOUSE_USER`)
+        #[arg(long)]
+        clickhouse_user: Option<String>,
+        /// ClickHouse HTTP password (env `SUREMIMI_CLICKHOUSE_PASS`)
+        #[arg(long)]
+        clickhouse_pass: Option<String>,
+        /// Optional PEM certificate chain path to enable native HTTPS / WSS TLS termination (env `SUREMIMI_TLS_CERT`)
+        #[arg(long)]
+        tls_cert: Option<String>,
+        /// Optional PEM private key path paired with `--tls-cert` (env `SUREMIMI_TLS_KEY`)
+        #[arg(long)]
+        tls_key: Option<String>,
         /// Optional declarative YAML project directory to load (`project.yaml`, `runtime.yaml`, `profiles/*.yaml`, `devices.yaml`, ...)
         #[arg(long)]
         config_dir: Option<PathBuf>,
@@ -244,8 +277,12 @@ fn main() -> Result<()> {
             mqtt_username,
             mqtt_password,
             mqtt_qos,
+            mqtt_ca_cert,
+            mqtt_insecure_tls,
+            mqtt_allow_write_back,
             sim_interval_ms,
             wal_dir,
+            wal_max_total_bytes,
             historian_sink,
             tdengine_url,
             tdengine_db,
@@ -260,6 +297,13 @@ fn main() -> Result<()> {
             influxdb_bucket,
             influxdb_token,
             influxdb_measurement,
+            clickhouse_url,
+            clickhouse_db,
+            clickhouse_table,
+            clickhouse_user,
+            clickhouse_pass,
+            tls_cert,
+            tls_key,
             config_dir,
             profile,
             python_bin,
@@ -277,7 +321,8 @@ fn main() -> Result<()> {
                 site,
                 workshop,
                 core_url,
-                augen_url,
+                augen_url: augen_url.first().cloned(),
+                augen_urls: augen_url,
                 gan_token,
                 gan_tag_prefix,
                 mqtt_url,
@@ -288,8 +333,12 @@ fn main() -> Result<()> {
                 mqtt_username,
                 mqtt_password,
                 mqtt_qos,
+                mqtt_ca_cert,
+                mqtt_insecure_tls,
+                mqtt_allow_write_back,
                 sim_interval_ms,
                 wal_dir,
+                wal_max_total_bytes,
                 historian_sink,
                 tdengine_url,
                 tdengine_db,
@@ -304,6 +353,13 @@ fn main() -> Result<()> {
                 influxdb_bucket,
                 influxdb_token,
                 influxdb_measurement,
+                clickhouse_url,
+                clickhouse_db,
+                clickhouse_table,
+                clickhouse_user,
+                clickhouse_pass,
+                tls_cert,
+                tls_key,
                 config_dir,
                 profiles: profile,
                 python_bin,
@@ -482,6 +538,13 @@ fn main() -> Result<()> {
                             .historian
                             .influxdb
                             .measurement
+                            .as_deref()
+                            .unwrap_or("suremimi_telemetry"),
+                        "clickhouse" | "ch" => cfg
+                            .runtime
+                            .historian
+                            .clickhouse
+                            .table
                             .as_deref()
                             .unwrap_or("suremimi_telemetry"),
                         _ => cfg

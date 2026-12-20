@@ -5,6 +5,24 @@ All notable changes to **SureMimi (烁耳)** are documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Historian External TSDB Read Queries, Downsampling & ClickHouse Sink**:
+  - Implemented async `HistorySink::query_history` across **TDengine v3** (narrow & wide super-tables), **QuestDB** (`/exec`), **InfluxDB v2** (Flux) / **v3** (`query_sql`), and **ClickHouse** (`JSONEachRow`), wired through `CachedHistorySink::query_with_source` with transparent offline fallback to the bounded local memory cache.
+  - Added server-side **LTTB**, **`bucket_avg`**, and **`bucket_min_max`** downsampling (`?downsample=lttb|bucket_avg|bucket_min_max&bucketMs=...`) on `GET /api/v1/historian/query`.
+  - Added **`ClickHouseSink`** (`--historian-sink clickhouse`, auto `MergeTree` DDL, `JSONEachRow` batch writes, SQL reader, `runtime.yaml` `historian.clickhouse`, and `docker-compose.yml` `--profile clickhouse`).
+- **Disk WAL Total Capacity Quota (`max_total_bytes`) & Eviction Observability**:
+  - Added `WalConfig.max_total_bytes` (default `1 GiB`, `0` = unlimited, CLI `--wal-max-total-bytes` / `SUREMIMI_WAL_MAX_TOTAL_BYTES` / `historian.wal_max_total_bytes`) with FIFO oldest-segment eviction and checkpoint advancement so prolonged TSDB outages never exhaust edge IPC disks.
+  - Exported `suremimi_historian_wal_bytes`, `suremimi_historian_wal_max_total_bytes`, `suremimi_historian_wal_evicted_segments_total`, and `suremimi_historian_wal_evicted_bytes_total` on Prometheus `/metrics`.
+- **Scalable GAN Incremental/Chunked Catalog Sync & Dual-Homed HA**:
+  - Replaced unconditional 5-second full-JSON catalog pushes with `GanCatalogTracker` structural diffing (zero catalog frames emitted during steady-state value updates) and bounded `5,000`-item chunking (`GAN_CATALOG_CHUNK_SIZE`) for 100k–1M tag edge nodes.
+  - Added **Dual-Homed Active-Active HA** (`--augen-url url1,url2`, `SUREMIMI_AUGEN_URLS`, `upstream.augen_urls`) spawning independent supervised tunnels per gateway and exposing `ganTunnels[]` on `GET /api/v1/instance`.
+- **Production TLS (`mqtts://` + Native HTTPS/WSS) & Sparkplug B Write-Back**:
+  - Enabled pure-Rust `mqtts://` / `ssl://` TLS via `tokio-rustls` (`--mqtt-ca-cert`, `--mqtt-insecure-tls`, `mqtt.ca_cert_path`, `mqtt.insecure_skip_verify`).
+  - Added opt-in Sparkplug B `NCMD`/`DCMD` write-back (`--mqtt-allow-write-back`, default `false`, strictly blocked under `--read-only`).
+  - Added optional native HTTPS/WSS TLS termination on `suremimi serve` (`--tls-cert`, `--tls-key`, `server.tls_cert`, `server.tls_key`).
+- **Pure-Rust Modbus RTU-over-TCP & Unix Serial Transport**:
+  - Added IEEE CRC-16/Modbus RTU framing supporting `modbus+rtu-tcp://host:port` (industrial RS-485 Ethernet gateways) and zero-`libudev` Unix serial `modbus+rtu:///dev/ttyUSB0?baud=9600&parity=N&stop_bits=1`.
+- **Declarative YAML Live Hot-Reload (`POST /api/v1/config/reload` & Unix `SIGHUP`)**:
+  - Atomic validate-first hot reload of `config-dir` + active profiles, registering new tags/UDTs and restarting YAML southbound drivers without stopping the `suremimi` process.
 - **Unified Declarative `runtime.yaml` & `${ENV}` Interpolation**: All `suremimi serve` runtime parameters (`node`, `server`, `historian`, `mqtt`, `upstream`) can now be configured declaratively in `runtime.yaml` (or `project.yaml: runtime:`) with `${VAR}`, `${VAR:-default}`, `${VAR:?error}`, and `$$` interpolation, following deterministic 4-layer precedence (`CLI > Env > Active Profiles > Base runtime.yaml > Default`).
 - **Multi-Profile Overlay Engine (`--profile prod,line-b` / `SUREMIMI_PROFILES`)**: Stack multiple profiles from `profiles/<name>.yaml` in order with deep-merging of `runtime`, `devices_override`, `instances_override`, `tags_override`, and additive topology items; added `suremimi config validate <dir> --profile ... --print-effective` with automatic secret redaction and per-tag historian routing inspection.
 - **Multi-Supertable & Multi-Database TDengine Historian (Narrow + UDT Wide) + Cross-Sink Routing**:

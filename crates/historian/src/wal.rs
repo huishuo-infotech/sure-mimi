@@ -17,6 +17,9 @@ use tracing::warn;
 const FRAME_MAGIC: [u8; 4] = *b"SAWL";
 const FRAME_HEADER_LEN: usize = 4 + 8 + 4 + 4; // magic(4) + seq(8) + payload_len(4) + crc32(4)
 
+/// Default total disk budget across all WAL segments (1 GiB).
+pub const DEFAULT_WAL_MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
 /// Configuration for [`DiskWal`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WalConfig {
@@ -24,8 +27,17 @@ pub struct WalConfig {
     pub dir: PathBuf,
     /// Rotate to a new segment file once the active segment reaches this byte size.
     pub max_segment_bytes: u64,
+    /// Maximum total bytes retained across all WAL segments (`0` = unlimited).
+    /// When exceeded during prolonged TSDB outages, oldest sealed segments are evicted in FIFO
+    /// order so the edge IPC disk is never exhausted.
+    #[serde(default = "default_wal_max_total_bytes")]
+    pub max_total_bytes: u64,
     /// Call `sync_data()` on every `append()` for strict fsync durability.
     pub sync_on_write: bool,
+}
+
+fn default_wal_max_total_bytes() -> u64 {
+    DEFAULT_WAL_MAX_TOTAL_BYTES
 }
 
 impl WalConfig {
@@ -33,6 +45,7 @@ impl WalConfig {
         Self {
             dir: dir.into(),
             max_segment_bytes: 16 * 1024 * 1024, // 16 MiB
+            max_total_bytes: DEFAULT_WAL_MAX_TOTAL_BYTES,
             sync_on_write: false,
         }
     }
@@ -50,9 +63,12 @@ pub struct WalRecord {
 pub struct WalStats {
     pub segment_count: usize,
     pub total_bytes: u64,
+    pub max_total_bytes: u64,
     pub acked_seq: u64,
     pub last_seq: u64,
     pub pending_frames: u64,
+    pub evicted_segments: u64,
+    pub evicted_bytes: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,6 +91,8 @@ struct WalInner {
     active_size: u64,
     next_seq: u64,
     acked_seq: u64,
+    evicted_segments: u64,
+    evicted_bytes: u64,
 }
 
 /// Thread-safe segmented Disk WAL supporting store-and-forward buffering during sink outages.
@@ -140,16 +158,21 @@ impl DiskWal {
                 (seg_id, file, 0)
             };
 
+        let mut inner = WalInner {
+            config,
+            segments,
+            active_segment_id,
+            active_file,
+            active_size,
+            next_seq: highest_seq + 1,
+            acked_seq,
+            evicted_segments: 0,
+            evicted_bytes: 0,
+        };
+        enforce_disk_quota(&mut inner)?;
+
         Ok(Self {
-            inner: Mutex::new(WalInner {
-                config,
-                segments,
-                active_segment_id,
-                active_file,
-                active_size,
-                next_seq: highest_seq + 1,
-                acked_seq,
-            }),
+            inner: Mutex::new(inner),
         })
     }
 
@@ -191,6 +214,8 @@ impl DiskWal {
             meta.size_bytes = active_size;
             meta.max_seq = seq;
         }
+
+        enforce_disk_quota(&mut guard)?;
 
         Ok(seq)
     }
@@ -372,11 +397,79 @@ impl DiskWal {
         WalStats {
             segment_count: guard.segments.len(),
             total_bytes,
+            max_total_bytes: guard.config.max_total_bytes,
             acked_seq: guard.acked_seq,
             last_seq,
             pending_frames: last_seq.saturating_sub(guard.acked_seq),
+            evicted_segments: guard.evicted_segments,
+            evicted_bytes: guard.evicted_bytes,
         }
     }
+}
+
+/// Evict oldest sealed WAL segments in FIFO order whenever `total_bytes > max_total_bytes`.
+/// Always preserves the active segment so writes never deadlock, and advances `acked_seq`
+/// atomically past any evicted frames so `read_unacked` and recovery remain consistent.
+fn enforce_disk_quota(guard: &mut WalInner) -> Result<()> {
+    let limit = guard.config.max_total_bytes;
+    if limit == 0 {
+        return Ok(());
+    }
+
+    let mut total_bytes: u64 = guard.segments.values().map(|m| m.size_bytes).sum();
+    if total_bytes <= limit {
+        return Ok(());
+    }
+
+    let active_id = guard.active_segment_id;
+    let sealed_ids: Vec<u64> = guard
+        .segments
+        .keys()
+        .copied()
+        .filter(|&id| id < active_id)
+        .collect();
+
+    let mut new_acked = guard.acked_seq;
+    let mut evicted_any = false;
+
+    for seg_id in sealed_ids {
+        if total_bytes <= limit {
+            break;
+        }
+        if let Some(meta) = guard.segments.remove(&seg_id) {
+            if let Err(e) = fs::remove_file(&meta.path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(
+                        segment_id = seg_id,
+                        path = %meta.path.display(),
+                        error = %e,
+                        "failed to remove evicted WAL segment"
+                    );
+                }
+            }
+            total_bytes = total_bytes.saturating_sub(meta.size_bytes);
+            guard.evicted_segments = guard.evicted_segments.saturating_add(1);
+            guard.evicted_bytes = guard.evicted_bytes.saturating_add(meta.size_bytes);
+            if meta.max_seq > new_acked {
+                new_acked = meta.max_seq;
+            }
+            evicted_any = true;
+            warn!(
+                segment_id = seg_id,
+                evicted_bytes = meta.size_bytes,
+                remaining_bytes = total_bytes,
+                max_total_bytes = limit,
+                "Disk WAL exceeded max_total_bytes quota; evicted oldest sealed segment"
+            );
+        }
+    }
+
+    if evicted_any && new_acked > guard.acked_seq {
+        save_checkpoint_atomic(&guard.config.dir, new_acked)?;
+        guard.acked_seq = new_acked;
+    }
+
+    Ok(())
 }
 
 fn rotate_segment(guard: &mut WalInner) -> Result<()> {
@@ -764,6 +857,7 @@ mod tests {
         let cfg = WalConfig {
             dir: dir.clone(),
             max_segment_bytes: 512,
+            max_total_bytes: 0,
             sync_on_write: false,
         };
 
@@ -809,6 +903,7 @@ mod tests {
         let cfg = WalConfig {
             dir: dir.clone(),
             max_segment_bytes: 64 * 1024,
+            max_total_bytes: 0,
             sync_on_write: true,
         };
 
@@ -843,6 +938,49 @@ mod tests {
         assert_eq!(next_seq, 11);
         let recs2 = wal.read_unacked(100).unwrap();
         assert_eq!(recs2.len(), 11);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_enforces_max_total_bytes_quota_with_fifo_eviction() {
+        let dir = temp_wal_dir("quota-evict");
+        let cfg = WalConfig {
+            dir: dir.clone(),
+            max_segment_bytes: 512,
+            max_total_bytes: 1_200,
+            sync_on_write: false,
+        };
+
+        let wal = DiskWal::open(cfg.clone()).unwrap();
+        for i in 0..60u32 {
+            wal.append(&[sample_point(i)]).unwrap();
+        }
+        let stats = wal.stats();
+        assert!(
+            stats.evicted_segments >= 1,
+            "expected oldest sealed segments to be evicted under 1200B quota, got {stats:?}"
+        );
+        assert!(stats.evicted_bytes > 0);
+        assert!(
+            stats.total_bytes <= 1_200,
+            "WAL total_bytes ({}) must stay within max_total_bytes (1200)",
+            stats.total_bytes
+        );
+        assert!(
+            stats.acked_seq > 0,
+            "eviction must advance acked_seq past evicted segments"
+        );
+
+        // Unacked reads must start strictly after evicted acked_seq and remain readable across reopen
+        let unacked = wal.read_unacked(200).unwrap();
+        assert!(!unacked.is_empty());
+        assert!(unacked.iter().all(|r| r.seq > stats.acked_seq));
+        drop(wal);
+
+        let wal2 = DiskWal::open(cfg).unwrap();
+        assert_eq!(wal2.stats().acked_seq, stats.acked_seq);
+        assert_eq!(wal2.stats().last_seq, 60);
 
         let _ = fs::remove_dir_all(&dir);
     }

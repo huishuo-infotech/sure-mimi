@@ -8,6 +8,7 @@
 #      docker compose --profile questdb up
 #      docker compose --profile tdengine up
 #      docker compose --profile influxdb up
+#      docker compose --profile clickhouse up
 #      docker compose --profile mqtt up
 #      docker compose --profile prometheus up
 # =============================================================================
@@ -31,6 +32,9 @@ services:
       SUREMIMI_INFLUXDB_ORG: ${SUREMIMI_INFLUXDB_ORG:-suremimi}
       SUREMIMI_INFLUXDB_BUCKET: ${SUREMIMI_INFLUXDB_BUCKET:-telemetry}
       SUREMIMI_INFLUXDB_TOKEN: ${SUREMIMI_INFLUXDB_TOKEN:-dev-influx-token}
+      SUREMIMI_CLICKHOUSE_URL: ${SUREMIMI_CLICKHOUSE_URL:-http://clickhouse:8123}
+      SUREMIMI_CLICKHOUSE_DB: ${SUREMIMI_CLICKHOUSE_DB:-default}
+      SUREMIMI_CLICKHOUSE_TABLE: ${SUREMIMI_CLICKHOUSE_TABLE:-suremimi_telemetry}
       # Uncomment or pass via `.env` to enable northbound MQTT / Sparkplug B:
       # SUREMIMI_MQTT_URL: mqtt://mosquitto:1883
       # SUREMIMI_MQTT_FORMAT: sparkplug_b
@@ -74,6 +78,14 @@ services:
     volumes:
       - influxdb_data:/var/lib/influxdb2
 
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    profiles: ["clickhouse"]
+    ports:
+      - "8123:8123"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+
   mosquitto:
     image: eclipse-mosquitto:2
     profiles: ["mqtt"]
@@ -107,3 +119,4 @@ volumes:
   questdb_data:
   tdengine_data:
   influxdb_data:
+  clickhouse_data:

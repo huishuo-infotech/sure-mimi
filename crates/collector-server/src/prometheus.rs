@@ -223,6 +223,52 @@ pub fn render_prometheus_metrics(state: &CollectorState) -> String {
         );
         let _ = writeln!(out, "# TYPE suremimi_historian_wal_segments gauge");
         let _ = writeln!(out, "suremimi_historian_wal_segments {}", hm.wal.segment_count);
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_wal_bytes Current total size of WAL segment files on disk in bytes."
+        );
+        let _ = writeln!(out, "# TYPE suremimi_historian_wal_bytes gauge");
+        let _ = writeln!(out, "suremimi_historian_wal_bytes {}", hm.wal.total_bytes);
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_wal_max_total_bytes Configured maximum total Disk WAL quota in bytes (0=unlimited)."
+        );
+        let _ = writeln!(out, "# TYPE suremimi_historian_wal_max_total_bytes gauge");
+        let _ = writeln!(
+            out,
+            "suremimi_historian_wal_max_total_bytes {}",
+            hm.wal.max_total_bytes
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_wal_evicted_segments_total Total oldest WAL segments evicted due to disk quota."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE suremimi_historian_wal_evicted_segments_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_wal_evicted_segments_total {}",
+            hm.wal.evicted_segments
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_wal_evicted_bytes_total Total WAL bytes evicted due to disk quota."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE suremimi_historian_wal_evicted_bytes_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_wal_evicted_bytes_total {}",
+            hm.wal.evicted_bytes
+        );
     }
 
     // Managed Python script engine

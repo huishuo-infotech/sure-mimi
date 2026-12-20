@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Headless Axum HTTP + Binary WebSocket Delta Collector, Script Memory Tags, and Derived Tag Pipeline Server for SureMimi"
 
 [dependencies]
+async-trait.workspace = true
 axum.workspace = true
 bytes.workspace = true
 chrono.workspace = true
@@ -18,6 +19,8 @@ parking_lot.workspace = true
 reqwest.workspace = true
 rhai.workspace = true
 rustc-hash.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -30,8 +33,10 @@ suremimi-historian.workspace = true
 suremimi-tag-engine.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tokio-tungstenite.workspace = true
 tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true

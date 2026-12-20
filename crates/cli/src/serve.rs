@@ -12,33 +12,43 @@
 
 use crate::driver_runner::spawn_project_drivers;
 use anyhow::{Context, Result};
+use async_trait::async_trait;
 use axum::serve::ListenerExt;
 use chrono::Utc;
+use hyper::server::conn::http1;
+use hyper_util::rt::TokioIo;
+use hyper_util::service::TowerToHyperService;
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use suremimi_collector_server::{
-    build_router, CollectorState, DriverStatus, GanTunnelConfig, MimiStateStore, MqttBridgeConfig,
-    MqttPayloadFormat, NodeIdentity, PythonWorkerConfig, DEFAULT_HEARTBEAT_INTERVAL,
+    build_router, CollectorState, ConfigReloadReport, ConfigReloader, DriverStatus,
+    GanTunnelConfig, MimiStateStore, MqttBridgeConfig, MqttPayloadFormat, NodeIdentity,
+    PythonWorkerConfig, DEFAULT_HEARTBEAT_INTERVAL,
 };
 use suremimi_core_types::{
     DataType, HistoryRouteRule, ProjectConfig, Quality, RuntimeConfig, TagId, TagWrite,
     TdengineSuperTableSpec,
 };
 use suremimi_historian::{
-    resolve_super_table_specs, CachedHistorySink, HistorianPipeline, HistorianPipelineConfig,
-    HistoryRouter, HistorySink, InfluxDbConfig, InfluxDbSink, MemorySink, QuestDbConfig,
-    QuestDbSink, QuestDbTransport, SdtConfig, TdengineConfig, TdengineSink, WalConfig,
+    resolve_super_table_specs, CachedHistorySink, ClickHouseConfig, ClickHouseSink,
+    HistorianPipeline, HistorianPipelineConfig, HistoryRouter, HistorySink, InfluxDbConfig,
+    InfluxDbSink, MemorySink, QuestDbConfig, QuestDbSink, QuestDbTransport, SdtConfig,
+    TdengineConfig, TdengineSink, WalConfig, DEFAULT_WAL_MAX_TOTAL_BYTES,
 };
 use suremimi_storage_config::load_from_dir_with_profiles;
 use suremimi_tag_engine::udt::{expand_project_tags, load_project_into_engine};
 use suremimi_tag_engine::{TagEngine, TagRegistration};
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
+use tokio::task::JoinHandle;
+use tokio_rustls::TlsAcceptor;
 use tracing::{info, warn};
 
 const ENV_PROFILES: &str = "SUREMIMI_PROFILES";
@@ -48,8 +58,12 @@ const ENV_DISPLAY_NAME: &str = "SUREMIMI_DISPLAY_NAME";
 const ENV_SITE: &str = "SUREMIMI_SITE";
 const ENV_WORKSHOP: &str = "SUREMIMI_WORKSHOP";
 const ENV_WAL_DIR: &str = "SUREMIMI_WAL_DIR";
+const ENV_WAL_MAX_TOTAL_BYTES: &str = "SUREMIMI_WAL_MAX_TOTAL_BYTES";
+const ENV_TLS_CERT: &str = "SUREMIMI_TLS_CERT";
+const ENV_TLS_KEY: &str = "SUREMIMI_TLS_KEY";
 const ENV_CORE_URL: &str = "SUREMIMI_CORE_URL";
 const ENV_AUGEN_URL: &str = "SUREMIMI_AUGEN_URL";
+const ENV_AUGEN_URLS: &str = "SUREMIMI_AUGEN_URLS";
 const ENV_GAN_TOKEN: &str = "SUREMIMI_GAN_TOKEN";
 const ENV_GAN_TAG_PREFIX: &str = "SUREMIMI_GAN_TAG_PREFIX";
 const ENV_API_TOKEN: &str = "SUREMIMI_API_TOKEN";
@@ -67,6 +81,9 @@ const ENV_MQTT_NODE_ID: &str = "SUREMIMI_MQTT_NODE_ID";
 const ENV_MQTT_USERNAME: &str = "SUREMIMI_MQTT_USERNAME";
 const ENV_MQTT_PASSWORD: &str = "SUREMIMI_MQTT_PASSWORD";
 const ENV_MQTT_QOS: &str = "SUREMIMI_MQTT_QOS";
+const ENV_MQTT_CA_CERT: &str = "SUREMIMI_MQTT_CA_CERT";
+const ENV_MQTT_INSECURE_TLS: &str = "SUREMIMI_MQTT_INSECURE_TLS";
+const ENV_MQTT_ALLOW_WRITE_BACK: &str = "SUREMIMI_MQTT_ALLOW_WRITE_BACK";
 const ENV_HISTORIAN_SINK: &str = "SUREMIMI_HISTORIAN_SINK";
 const ENV_TDENGINE_URL: &str = "SUREMIMI_TDENGINE_URL";
 const ENV_TDENGINE_DB: &str = "SUREMIMI_TDENGINE_DB";
@@ -81,6 +98,11 @@ const ENV_INFLUXDB_ORG: &str = "SUREMIMI_INFLUXDB_ORG";
 const ENV_INFLUXDB_BUCKET: &str = "SUREMIMI_INFLUXDB_BUCKET";
 const ENV_INFLUXDB_TOKEN: &str = "SUREMIMI_INFLUXDB_TOKEN";
 const ENV_INFLUXDB_MEASUREMENT: &str = "SUREMIMI_INFLUXDB_MEASUREMENT";
+const ENV_CLICKHOUSE_URL: &str = "SUREMIMI_CLICKHOUSE_URL";
+const ENV_CLICKHOUSE_DB: &str = "SUREMIMI_CLICKHOUSE_DB";
+const ENV_CLICKHOUSE_TABLE: &str = "SUREMIMI_CLICKHOUSE_TABLE";
+const ENV_CLICKHOUSE_USER: &str = "SUREMIMI_CLICKHOUSE_USER";
+const ENV_CLICKHOUSE_PASS: &str = "SUREMIMI_CLICKHOUSE_PASS";
 
 /// CLI configuration for `suremimi serve`.
 ///
@@ -95,6 +117,7 @@ pub struct ServeConfig {
     pub workshop: Option<String>,
     pub core_url: Option<String>,
     pub augen_url: Option<String>,
+    pub augen_urls: Vec<String>,
     pub gan_token: Option<String>,
     pub gan_tag_prefix: Option<String>,
     pub mqtt_url: Option<String>,
@@ -105,8 +128,12 @@ pub struct ServeConfig {
     pub mqtt_username: Option<String>,
     pub mqtt_password: Option<String>,
     pub mqtt_qos: Option<u8>,
+    pub mqtt_ca_cert: Option<String>,
+    pub mqtt_insecure_tls: Option<bool>,
+    pub mqtt_allow_write_back: Option<bool>,
     pub sim_interval_ms: Option<u64>,
     pub wal_dir: Option<PathBuf>,
+    pub wal_max_total_bytes: Option<u64>,
     pub historian_sink: Option<String>,
     pub tdengine_url: Option<String>,
     pub tdengine_db: Option<String>,
@@ -121,6 +148,13 @@ pub struct ServeConfig {
     pub influxdb_bucket: Option<String>,
     pub influxdb_token: Option<String>,
     pub influxdb_measurement: Option<String>,
+    pub clickhouse_url: Option<String>,
+    pub clickhouse_db: Option<String>,
+    pub clickhouse_table: Option<String>,
+    pub clickhouse_user: Option<String>,
+    pub clickhouse_pass: Option<String>,
+    pub tls_cert: Option<String>,
+    pub tls_key: Option<String>,
     pub config_dir: Option<PathBuf>,
     pub profiles: Vec<String>,
     pub python_bin: Option<String>,
@@ -244,6 +278,7 @@ pub fn build_history_router_for_project(
         "influxdb" | "influx" | "influxdb2" | "influxdb3" => {
             proj.runtime.historian.influxdb.routing.clone()
         }
+        "clickhouse" | "ch" => proj.runtime.historian.clickhouse.routing.clone(),
         _ => proj.runtime.historian.tdengine.routing.clone(),
     };
     rules.extend(proj.runtime.historian.routing.iter().cloned());
@@ -335,6 +370,7 @@ fn parse_questdb_transport(raw_url: &str) -> Result<(QuestDbTransport, String)> 
 struct WiredHistorian {
     pipeline: Arc<HistorianPipeline>,
     memory_cache: Arc<MemorySink>,
+    history_reader: Option<Arc<CachedHistorySink>>,
     sink_name: String,
     sink_target: Option<String>,
     replayed_wal_points: usize,
@@ -369,6 +405,7 @@ fn start_historian_pipeline(
             Ok(WiredHistorian {
                 pipeline: Arc::new(pipeline_raw),
                 memory_cache,
+                history_reader: None,
                 sink_name: "memory".to_string(),
                 sink_target: None,
                 replayed_wal_points,
@@ -447,15 +484,18 @@ fn start_historian_pipeline(
 
             let primary: Arc<dyn HistorySink> = Arc::new(td_sink);
             let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
-            let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
-                format!(
-                    "failed to start TDengine HistorianPipeline at {:?}",
-                    wal_dir
-                )
-            })?;
+            let pipeline_raw =
+                HistorianPipeline::start(hist_cfg, Arc::clone(&cached_sink) as Arc<dyn HistorySink>)
+                    .with_context(|| {
+                        format!(
+                            "failed to start TDengine HistorianPipeline at {:?}",
+                            wal_dir
+                        )
+                    })?;
             Ok(WiredHistorian {
                 pipeline: Arc::new(pipeline_raw),
                 memory_cache,
+                history_reader: Some(cached_sink),
                 sink_name: "tdengine".to_string(),
                 sink_target: Some(target_display),
                 replayed_wal_points: 0,
@@ -502,15 +542,18 @@ fn start_historian_pipeline(
             .with_router(router);
             let primary: Arc<dyn HistorySink> = Arc::new(qdb_sink);
             let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
-            let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
-                format!(
-                    "failed to start QuestDB HistorianPipeline at {:?}",
-                    wal_dir
-                )
-            })?;
+            let pipeline_raw =
+                HistorianPipeline::start(hist_cfg, Arc::clone(&cached_sink) as Arc<dyn HistorySink>)
+                    .with_context(|| {
+                        format!(
+                            "failed to start QuestDB HistorianPipeline at {:?}",
+                            wal_dir
+                        )
+                    })?;
             Ok(WiredHistorian {
                 pipeline: Arc::new(pipeline_raw),
                 memory_cache,
+                history_reader: Some(cached_sink),
                 sink_name: "questdb".to_string(),
                 sink_target: Some(target_display),
                 replayed_wal_points: 0,
@@ -574,23 +617,107 @@ fn start_historian_pipeline(
             .with_router(router);
             let primary: Arc<dyn HistorySink> = Arc::new(influx_sink);
             let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
-            let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
-                format!(
-                    "failed to start InfluxDB HistorianPipeline at {:?}",
-                    wal_dir
-                )
-            })?;
+            let pipeline_raw =
+                HistorianPipeline::start(hist_cfg, Arc::clone(&cached_sink) as Arc<dyn HistorySink>)
+                    .with_context(|| {
+                        format!(
+                            "failed to start InfluxDB HistorianPipeline at {:?}",
+                            wal_dir
+                        )
+                    })?;
             Ok(WiredHistorian {
                 pipeline: Arc::new(pipeline_raw),
                 memory_cache,
+                history_reader: Some(cached_sink),
                 sink_name: "influxdb".to_string(),
+                sink_target: Some(target_display),
+                replayed_wal_points: 0,
+            })
+        }
+        "clickhouse" | "ch" => {
+            let defaults = ClickHouseConfig::default();
+            let ch_yaml = &yaml_rt.historian.clickhouse;
+            let endpoint_url = resolve_str_4(
+                cfg.clickhouse_url.as_deref(),
+                ENV_CLICKHOUSE_URL,
+                ch_yaml.url.as_deref(),
+                &defaults.endpoint_url,
+            );
+            let database = resolve_str_4(
+                cfg.clickhouse_db.as_deref(),
+                ENV_CLICKHOUSE_DB,
+                ch_yaml.database.as_deref(),
+                &defaults.database,
+            );
+            let table = resolve_str_4(
+                cfg.clickhouse_table.as_deref(),
+                ENV_CLICKHOUSE_TABLE,
+                ch_yaml.table.as_deref(),
+                &defaults.table,
+            );
+            let username = resolve_str_4(
+                cfg.clickhouse_user.as_deref(),
+                ENV_CLICKHOUSE_USER,
+                ch_yaml.username.as_deref(),
+                &defaults.username,
+            );
+            let password = resolve_str_4(
+                cfg.clickhouse_pass.as_deref(),
+                ENV_CLICKHOUSE_PASS,
+                ch_yaml.password.as_deref(),
+                &defaults.password,
+            );
+            let auto_create_table = ch_yaml
+                .auto_create_table
+                .unwrap_or(defaults.auto_create_table);
+            let timeout_ms = ch_yaml.timeout_ms.unwrap_or(defaults.timeout_ms);
+            let (router, _) = build_history_router_for_project(
+                project,
+                "clickhouse",
+                &table,
+                site,
+                workshop,
+            );
+            let target_display = format!(
+                "{}/{} ({})",
+                endpoint_url.trim_end_matches('/'),
+                database,
+                table
+            );
+            let ch_sink = ClickHouseSink::new(ClickHouseConfig {
+                endpoint_url,
+                database,
+                table,
+                username,
+                password,
+                auto_create_table,
+                timeout_ms,
+                routing: ch_yaml.routing.clone(),
+            })
+            .context("failed to initialize ClickHouse historian sink")?
+            .with_router(router);
+            let primary: Arc<dyn HistorySink> = Arc::new(ch_sink);
+            let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
+            let pipeline_raw =
+                HistorianPipeline::start(hist_cfg, Arc::clone(&cached_sink) as Arc<dyn HistorySink>)
+                    .with_context(|| {
+                        format!(
+                            "failed to start ClickHouse HistorianPipeline at {:?}",
+                            wal_dir
+                        )
+                    })?;
+            Ok(WiredHistorian {
+                pipeline: Arc::new(pipeline_raw),
+                memory_cache,
+                history_reader: Some(cached_sink),
+                sink_name: "clickhouse".to_string(),
                 sink_target: Some(target_display),
                 replayed_wal_points: 0,
             })
         }
         other => {
             anyhow::bail!(
-                "unsupported --historian-sink `{other}` (expected one of: memory, tdengine, questdb, influxdb)"
+                "unsupported --historian-sink `{other}` (expected one of: memory, tdengine, questdb, influxdb, clickhouse)"
             );
         }
     }
@@ -1313,7 +1440,15 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     };
 
     // 2. HistorianPipeline (SDT + segmented CRC32 Disk WAL + pluggable multi-supertable sink)
-    let mut hist_cfg = HistorianPipelineConfig::new(WalConfig::new(wal_dir.clone()));
+    let mut wal_cfg = WalConfig::new(wal_dir.clone());
+    wal_cfg.max_total_bytes = resolve_u64_4(
+        cfg.wal_max_total_bytes,
+        ENV_WAL_MAX_TOTAL_BYTES,
+        yaml_rt.historian.wal_max_total_bytes,
+        DEFAULT_WAL_MAX_TOTAL_BYTES,
+    );
+    let wal_max_total_bytes = wal_cfg.max_total_bytes;
+    let mut hist_cfg = HistorianPipelineConfig::new(wal_cfg);
     hist_cfg.enable_sdt = yaml_rt.historian.enable_sdt.unwrap_or(true);
     hist_cfg.default_sdt = SdtConfig {
         comp_dev: yaml_rt.historian.sdt_deviation.unwrap_or(0.15),
@@ -1341,7 +1476,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     let replayed_wal_points = wired_hist.replayed_wal_points;
     let historian_sink_summary = match &wired_hist.sink_target {
         Some(target) => format!(
-            "{} ({target}; local memory query cache active)",
+            "{} ({target}; TSDB query + memory cache fallback active)",
             wired_hist.sink_name
         ),
         None => format!(
@@ -1349,6 +1484,28 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
             wired_hist.sink_name
         ),
     };
+
+    // 2b. Optional Native HTTPS / WSS TLS Termination
+    let tls_cert = resolve_opt_4(
+        cfg.tls_cert.as_deref(),
+        ENV_TLS_CERT,
+        yaml_rt.server.tls_cert.as_deref(),
+    );
+    let tls_key = resolve_opt_4(
+        cfg.tls_key.as_deref(),
+        ENV_TLS_KEY,
+        yaml_rt.server.tls_key.as_deref(),
+    );
+    let tls_acceptor: Option<TlsAcceptor> = match (tls_cert.as_deref(), tls_key.as_deref()) {
+        (Some(cert_path), Some(key_path)) => {
+            Some(build_server_tls_acceptor(cert_path, key_path)?)
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("both `--tls-cert` and `--tls-key` must be provided together to enable HTTPS/WSS");
+        }
+        (None, None) => None,
+    };
+    let tls_enabled = tls_acceptor.is_some();
 
     // 3. Bind TCP listener first so NodeIdentity reports the true bound address (even with port 0)
     let listener = TcpListener::bind(bind_addr)
@@ -1375,7 +1532,20 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     // 4. Wire CollectorState + Atomic State Store (`mimi-state.json`) + Restore Persisted State
     let state_path = wal_dir.join("mimi-state.json");
     let state_store = Arc::new(MimiStateStore::new(state_path.clone()));
-    let state = CollectorState::new(tag_engine.clone())
+
+    let yaml_driver_handles: Arc<AsyncMutex<Vec<JoinHandle<()>>>> =
+        Arc::new(AsyncMutex::new(Vec::new()));
+    let yaml_reloader: Option<Arc<YamlConfigReloader>> = cfg.config_dir.as_ref().map(|dir| {
+        Arc::new(YamlConfigReloader {
+            config_dir: dir.clone(),
+            profiles: active_profiles.clone(),
+            tag_engine: tag_engine.clone(),
+            state_cell: OnceLock::new(),
+            driver_handles: Arc::clone(&yaml_driver_handles),
+        })
+    });
+
+    let mut state = CollectorState::new(tag_engine.clone())
         .with_identity(identity)
         .with_historian(wired_hist.pipeline)
         .with_history_sink(wired_hist.memory_cache)
@@ -1384,6 +1554,15 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         .with_driver_count(baseline_driver_count)
         .with_api_token(api_token.clone())
         .with_read_only(read_only);
+    if let Some(reader) = wired_hist.history_reader {
+        state = state.with_history_reader(reader);
+    }
+    if let Some(reloader) = &yaml_reloader {
+        state = state.with_config_reloader(Arc::clone(reloader) as Arc<dyn ConfigReloader>);
+    }
+    if let Some(reloader) = &yaml_reloader {
+        let _ = reloader.state_cell.set(state.clone());
+    }
 
     let restore_summary = state.restore_persisted_state().with_context(|| {
         format!(
@@ -1414,11 +1593,12 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     let cov_bridge = state.spawn_cov_bridge(256);
 
     // 6. Start southbound drivers (YAML project devices or built-in workshop simulator + persisted dynamic drivers)
-    let mut driver_handles = Vec::new();
+    let mut sim_handles = Vec::new();
     if let Some(project) = &loaded_project {
-        driver_handles = spawn_project_drivers(project, tag_engine.clone(), &state);
+        let initial_handles = spawn_project_drivers(project, tag_engine.clone(), &state);
+        *yaml_driver_handles.lock().await = initial_handles;
     } else if let Some(workshop_tags) = workshop_tags_opt {
-        driver_handles.push(spawn_simulation_loop(
+        sim_handles.push(spawn_simulation_loop(
             tag_engine.clone(),
             workshop_tags,
             state.clone(),
@@ -1432,12 +1612,8 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         state.spawn_core_heartbeat(url.clone(), DEFAULT_HEARTBEAT_INTERVAL)
     });
 
-    // 8. Optional GAN-style edge-initiated full-duplex outgoing WS tunnel to SureAugen
-    let augen_url = resolve_opt_4(
-        cfg.augen_url.as_deref(),
-        ENV_AUGEN_URL,
-        yaml_rt.upstream.augen_url.as_deref(),
-    );
+    // 8. Optional GAN-style edge-initiated full-duplex outgoing WS tunnel(s) to SureAugen (Dual-Homed HA)
+    let augen_urls = resolve_augen_urls(&cfg, yaml_rt);
     let gan_token = resolve_opt_4(
         cfg.gan_token.as_deref(),
         ENV_GAN_TOKEN,
@@ -1449,12 +1625,20 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         yaml_rt.upstream.gan_tag_prefix.as_deref(),
     );
 
-    let gan_handle = augen_url.as_ref().map(|url| {
-        let mut gan_cfg = GanTunnelConfig::new(url.clone());
-        gan_cfg.gan_token = gan_token.clone();
-        gan_cfg.tag_prefix = gan_tag_prefix.clone();
-        state.spawn_gan_tunnel(gan_cfg)
-    });
+    let gan_handles: Vec<JoinHandle<()>> = if !augen_urls.is_empty() {
+        let configs: Vec<GanTunnelConfig> = augen_urls
+            .iter()
+            .map(|url| {
+                let mut gan_cfg = GanTunnelConfig::new(url.clone());
+                gan_cfg.gan_token = gan_token.clone();
+                gan_cfg.tag_prefix = gan_tag_prefix.clone();
+                gan_cfg
+            })
+            .collect();
+        state.spawn_gan_tunnels(configs)
+    } else {
+        Vec::new()
+    };
 
     // 8b. Optional Northbound MQTT 3.1.1 / Eclipse Sparkplug B v1.0 Publisher
     let mqtt_url = resolve_opt_4(
@@ -1512,11 +1696,51 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         )
         .unwrap_or_default();
         mqtt_cfg.qos = qos;
+        mqtt_cfg.ca_cert_path = resolve_opt_4(
+            cfg.mqtt_ca_cert.as_deref(),
+            ENV_MQTT_CA_CERT,
+            yaml_rt.mqtt.ca_cert_path.as_deref(),
+        );
+        mqtt_cfg.insecure_skip_verify = resolve_bool_4(
+            cfg.mqtt_insecure_tls,
+            ENV_MQTT_INSECURE_TLS,
+            yaml_rt.mqtt.insecure_skip_verify,
+            false,
+        );
+        mqtt_cfg.allow_write_back = resolve_bool_4(
+            cfg.mqtt_allow_write_back,
+            ENV_MQTT_ALLOW_WRITE_BACK,
+            yaml_rt.mqtt.allow_write_back,
+            false,
+        );
 
         Some(state.spawn_mqtt_bridge(mqtt_cfg))
     } else {
         None
     };
+
+    // 8c. Unix SIGHUP live YAML hot-reload listener (when --config-dir is configured)
+    #[cfg(unix)]
+    let sighup_handle = yaml_reloader.as_ref().map(|reloader| {
+        let reloader_cloned = Arc::clone(reloader);
+        tokio::spawn(async move {
+            if let Ok(mut sighup) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                while sighup.recv().await.is_some() {
+                    info!("SIGHUP received; reloading declarative YAML project configuration");
+                    match reloader_cloned.reload().await {
+                        Ok(rep) => info!(
+                            tags = rep.tags_registered,
+                            drivers = rep.drivers_restarted,
+                            "SIGHUP YAML hot-reload succeeded"
+                        ),
+                        Err(err) => warn!(%err, "SIGHUP YAML hot-reload failed; keeping previous live configuration"),
+                    }
+                }
+            }
+        })
+    });
 
     // 9. Start Managed Python 3.11+ Sidecar Script Worker (unless `--disable-python-worker`)
     let loopback_host = if actual_addr.ip().is_ipv6() {
@@ -1560,15 +1784,18 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         (false, false, true) => "ANONYMOUS LAN (--allow-anonymous-lan) + READ-ONLY",
         (false, false, false) => "ANONYMOUS LAN (--allow-anonymous-lan)",
     };
-    println!("  API Security    : {security_summary}");
-    println!("  HTTP REST API   : http://{actual_addr}");
-    println!("  Binary WS Feed  : ws://{actual_addr}/ws/v1/tags  (8B SA + 23B/Δ)");
-    println!("  Instance / Hlth : http://{actual_addr}/api/v1/instance  |  /health  |  /api/v1/metrics  |  /metrics");
-    println!("  Drivers / Write : http://{actual_addr}/api/v1/drivers  |  POST /api/v1/tags/write");
-    println!("  Memory Tags API : http://{actual_addr}/api/v1/memory-tags");
-    println!("  Derived Tags API: http://{actual_addr}/api/v1/derived-tags  (preview: /preview)");
-    println!("  Scripts API     : http://{actual_addr}/api/v1/scripts  (worker: /worker/status)");
-    println!("  Historian API   : http://{actual_addr}/api/v1/historian/stats  |  /query");
+    let http_scheme = if tls_enabled { "https" } else { "http" };
+    let ws_scheme = if tls_enabled { "wss" } else { "ws" };
+    println!("  API Security    : {security_summary}{}", if tls_enabled { " + TLS/WSS" } else { "" });
+    println!("  HTTP REST API   : {http_scheme}://{actual_addr}");
+    println!("  Binary WS Feed  : {ws_scheme}://{actual_addr}/ws/v1/tags  (8B SA + 23B/Δ)");
+    println!("  Instance / Hlth : {http_scheme}://{actual_addr}/api/v1/instance  |  /health  |  /api/v1/metrics  |  /metrics");
+    println!("  Drivers / Write : {http_scheme}://{actual_addr}/api/v1/drivers  |  POST /api/v1/tags/write");
+    println!("  Memory Tags API : {http_scheme}://{actual_addr}/api/v1/memory-tags");
+    println!("  Derived Tags API: {http_scheme}://{actual_addr}/api/v1/derived-tags  (preview: /preview)");
+    println!("  Scripts API     : {http_scheme}://{actual_addr}/api/v1/scripts  (worker: /worker/status)");
+    println!("  Historian API   : {http_scheme}://{actual_addr}/api/v1/historian/stats  |  /query");
+    println!("  Config Reload   : POST /api/v1/config/reload (or SIGHUP on Unix)");
     println!("  Sync Receiver   : POST /api/v1/sync/apply  |  GET /api/v1/sync/status");
     if let Some(url) = &core_url {
         println!(
@@ -1577,7 +1804,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
             DEFAULT_HEARTBEAT_INTERVAL.as_secs()
         );
     }
-    if let Some(gan_st) = state.gan_tunnel_status() {
+    for gan_st in state.gan_tunnel_statuses() {
         let prefix_disp = gan_tag_prefix
             .as_deref()
             .map(|p| format!(" [prefix: {p}]"))
@@ -1599,9 +1826,14 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     println!("  Source Mode     : {mode_summary}");
     println!("  Historian Sink  : {historian_sink_summary}");
     println!(
-        "  Disk WAL Path   : {} (replayed {} points)",
+        "  Disk WAL Path   : {} (replayed {} points, quota: {})",
         wal_dir.display(),
-        replayed_wal_points
+        replayed_wal_points,
+        if wal_max_total_bytes == 0 {
+            "unlimited".to_string()
+        } else {
+            format!("{} MiB", wal_max_total_bytes / (1024 * 1024))
+        }
     );
     println!(
         "  State Store     : {} (restored {} mem / {} derived / {} sync / {} drivers / {} scripts{})",
@@ -1623,11 +1855,8 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     println!("==================================================================");
     let _ = std::io::stdout().flush();
 
-    let listener = listener.tap_io(|tcp_stream| {
-        let _ = tcp_stream.set_nodelay(true);
-    });
     let shutdown_state = state.clone();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+    let shutdown_fut = async move {
         let wait_watchdog = async {
             let notified = watchdog_notify.notified();
             if watchdog_triggered.load(Ordering::Acquire) {
@@ -1673,28 +1902,46 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
                 _ = wait_watchdog => {}
             }
         }
-        // Close child Python worker immediately so open `/ws/v1/worker` WS closes cleanly
-        // and `axum::serve` returns promptly without waiting for the 700ms hard failsafe.
         shutdown_state.shutdown_python_worker().await;
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             info!("shutdown signal received, stopping SureMimi Collector...");
         }));
-    });
+    };
 
-    server.await.context("collector HTTP server exited with error")?;
+    if let Some(acceptor) = tls_acceptor {
+        serve_https_loop(listener, acceptor, app, shutdown_fut)
+            .await
+            .context("collector HTTPS server exited with error")?;
+    } else {
+        let listener = listener.tap_io(|tcp_stream| {
+            let _ = tcp_stream.set_nodelay(true);
+        });
+        axum::serve(listener, app)
+            .with_graceful_shutdown(shutdown_fut)
+            .await
+            .context("collector HTTP server exited with error")?;
+    }
+
     state.persist_state();
     state.shutdown_python_worker().await;
     state.shutdown_dynamic_drivers().await;
     if let Some(h) = heartbeat_handle {
         h.abort();
     }
-    if let Some(h) = gan_handle {
+    for h in gan_handles {
         h.abort();
     }
     if let Some(h) = mqtt_handle {
         h.abort();
     }
-    for h in driver_handles {
+    #[cfg(unix)]
+    if let Some(h) = sighup_handle {
+        h.abort();
+    }
+    for h in sim_handles {
+        h.abort();
+    }
+    for h in yaml_driver_handles.lock().await.drain(..) {
         h.abort();
     }
     cov_bridge.abort();
@@ -1707,6 +1954,160 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Resolve all configured SureAugen GAN target URLs (CLI > Env > `runtime.yaml`), deduplicated.
+fn resolve_augen_urls(cfg: &ServeConfig, yaml_rt: &RuntimeConfig) -> Vec<String> {
+    let mut raw: Vec<String> = Vec::new();
+    if !cfg.augen_urls.is_empty() {
+        raw.extend(cfg.augen_urls.iter().cloned());
+    } else if let Some(u) = &cfg.augen_url {
+        raw.push(u.clone());
+    } else if let Ok(env_multi) = std::env::var(ENV_AUGEN_URLS) {
+        raw.push(env_multi);
+    } else if let Ok(env_single) = std::env::var(ENV_AUGEN_URL) {
+        raw.push(env_single);
+    } else {
+        if !yaml_rt.upstream.augen_urls.is_empty() {
+            raw.extend(yaml_rt.upstream.augen_urls.iter().cloned());
+        }
+        if let Some(u) = &yaml_rt.upstream.augen_url {
+            raw.push(u.clone());
+        }
+    }
+
+    let mut out = Vec::new();
+    for entry in raw {
+        for part in entry.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x: &String| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// Build a `tokio_rustls::TlsAcceptor` from PEM certificate chain and private key files.
+#[allow(deprecated)]
+fn build_server_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor> {
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .with_context(|| format!("failed to open TLS certificate `{cert_path}`"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .with_context(|| format!("invalid PEM certificate in `{cert_path}`"))?;
+    if certs.is_empty() {
+        anyhow::bail!("no PEM certificates found in `{cert_path}`");
+    }
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .with_context(|| format!("failed to load TLS private key `{key_path}`"))?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .context("failed to initialize rustls server protocol versions")?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .context("TLS certificate and private key do not match")?;
+
+    Ok(TlsAcceptor::from(Arc::new(server_cfg)))
+}
+
+/// Serve Axum HTTP/1.1 + WebSocket upgrades over native `tokio-rustls` TLS.
+async fn serve_https_loop<F>(
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    app: axum::Router,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                break;
+            }
+            accepted = listener.accept() => {
+                let (tcp_stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(%err, "TLS TCP accept error");
+                        continue;
+                    }
+                };
+                let _ = tcp_stream.set_nodelay(true);
+                let acceptor = acceptor.clone();
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let tls_stream = match acceptor.accept(tcp_stream).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(%peer, %err, "HTTPS/WSS TLS handshake failed");
+                            return;
+                        }
+                    };
+                    let io = TokioIo::new(tls_stream);
+                    let service = TowerToHyperService::new(app);
+                    if let Err(err) = http1::Builder::new()
+                        .serve_connection(io, service)
+                        .with_upgrades()
+                        .await
+                    {
+                        tracing::debug!(%peer, %err, "HTTPS connection closed");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Live declarative YAML project hot-reloader backing `POST /api/v1/config/reload` and `SIGHUP`.
+struct YamlConfigReloader {
+    config_dir: PathBuf,
+    profiles: Vec<String>,
+    tag_engine: Arc<TagEngine>,
+    state_cell: OnceLock<CollectorState>,
+    driver_handles: Arc<AsyncMutex<Vec<JoinHandle<()>>>>,
+}
+
+#[async_trait]
+impl ConfigReloader for YamlConfigReloader {
+    async fn reload(&self) -> std::result::Result<ConfigReloadReport, String> {
+        let state = self
+            .state_cell
+            .get()
+            .ok_or_else(|| "collector state not initialized yet".to_string())?;
+
+        // 1. Atomic validate-first load of YAML directory + active profiles
+        let project = load_from_dir_with_profiles(&self.config_dir, &self.profiles)
+            .map_err(|e| format!("YAML validation failed (live config untouched): {e}"))?;
+
+        // 2. Register any newly added tags & UDT instances idempotently into TagEngine
+        let ids = load_project_into_engine(&project, &self.tag_engine)
+            .map_err(|e| format!("failed to register reloaded project tags: {e}"))?;
+
+        // 3. Stop previous YAML driver tasks and spawn updated project drivers cleanly
+        let mut handles_guard = self.driver_handles.lock().await;
+        for h in handles_guard.drain(..) {
+            h.abort();
+        }
+        let new_handles = spawn_project_drivers(&project, Arc::clone(&self.tag_engine), state);
+        let drivers_restarted = new_handles.len();
+        *handles_guard = new_handles;
+
+        let derived_rules_updated = state.derived_engine.list_rules().len();
+
+        Ok(ConfigReloadReport {
+            reloaded_at_ms: Utc::now().timestamp_millis(),
+            config_dir: self.config_dir.display().to_string(),
+            profiles: self.profiles.clone(),
+            tags_registered: ids.len(),
+            drivers_restarted,
+            derived_rules_updated,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -2185,6 +2586,70 @@ mod tests {
 
         drop(wired);
         server_handle.abort();
+        let _ = std::fs::remove_dir_all(&proj_dir);
+    }
+
+    #[tokio::test]
+    async fn yaml_hot_reload_validates_atomically_and_dual_homed_gan_urls_dedupe() {
+        use suremimi_storage_config::write_starter_project;
+
+        // 1. Dual-Homed GAN URL resolution & deduplication
+        let mut cfg = ServeConfig::default();
+        cfg.augen_urls = vec![
+            "http://10.0.0.1:8090,http://10.0.0.2:8090".to_string(),
+            "http://10.0.0.1:8090".to_string(),
+        ];
+        let urls = resolve_augen_urls(&cfg, &RuntimeConfig::default());
+        assert_eq!(
+            urls,
+            vec![
+                "http://10.0.0.1:8090".to_string(),
+                "http://10.0.0.2:8090".to_string()
+            ]
+        );
+
+        // 2. Live YAML hot-reload (`YamlConfigReloader`)
+        let proj_dir = std::env::temp_dir().join(format!(
+            "suremimi-hot-reload-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        write_starter_project(&proj_dir).unwrap();
+        let project = load_from_dir_with_profiles(&proj_dir, &[]).unwrap();
+        let tag_engine = Arc::new(TagEngine::new());
+        let initial_ids = load_project_into_engine(&project, &tag_engine).unwrap();
+
+        let driver_handles = Arc::new(AsyncMutex::new(Vec::new()));
+        let reloader = Arc::new(YamlConfigReloader {
+            config_dir: proj_dir.clone(),
+            profiles: Vec::new(),
+            tag_engine: Arc::clone(&tag_engine),
+            state_cell: OnceLock::new(),
+            driver_handles: Arc::clone(&driver_handles),
+        });
+        let state = CollectorState::new(Arc::clone(&tag_engine))
+            .with_config_reloader(Arc::clone(&reloader) as Arc<dyn ConfigReloader>);
+        let _ = reloader.state_cell.set(state);
+
+        // Append a brand-new tag to tags.yaml and hot-reload
+        let tags_file = proj_dir.join("tags.yaml");
+        let orig_tags = std::fs::read_to_string(&tags_file).unwrap();
+        let added = format!(
+            "{orig_tags}\n- path: \"Plant/HotReload/NewMetric\"\n  data_type: \"f64\"\n  unit: \"bar\"\n  scan_class: \"default_1000ms\"\n  deadband_mode: \"none\"\n  deadband_value: 0.0\n  writable: true\n  history_enabled: true\n"
+        );
+        std::fs::write(&tags_file, added).unwrap();
+
+        let report = reloader.reload().await.unwrap();
+        assert_eq!(report.tags_registered, initial_ids.len() + 1);
+        assert!(tag_engine.lookup("Plant/HotReload/NewMetric").is_some());
+
+        // Write invalid YAML -> reload MUST fail cleanly and keep live tags intact
+        std::fs::write(&tags_file, "not: [valid: yaml").unwrap();
+        assert!(reloader.reload().await.is_err());
+        assert!(tag_engine.lookup("Plant/HotReload/NewMetric").is_some());
+
+        for h in driver_handles.lock().await.drain(..) {
+            h.abort();
+        }
         let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }

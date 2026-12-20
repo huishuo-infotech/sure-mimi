@@ -395,6 +395,7 @@ mod tests {
         let mut cfg = HistorianPipelineConfig::new(WalConfig {
             dir: dir.clone(),
             max_segment_bytes: 32 * 1024, // force multiple WAL segments during outage
+            max_total_bytes: 0,
             sync_on_write: false,
         });
         // Disable SDT so all 5,000 points must arrive 1:1 with zero loss

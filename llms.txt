@@ -1,12 +1,12 @@
 # SureMimi (烁耳) — LLM / AI Agent Index
 
 > High-performance, pure-Rust, YAML-configured industrial edge data acquisition gateway,
-> million-tag UNS engine, SDT+WAL historian (TDengine / QuestDB / InfluxDB),
-> MQTT & Eclipse Sparkplug B publisher, Prometheus exporter, and zero-dependency Python 3.12 script engine.
+> million-tag UNS engine, SDT+WAL historian (TDengine / QuestDB / InfluxDB / ClickHouse with LTTB/bucket downsampling),
+> MQTT/MQTTS & Eclipse Sparkplug B publisher, native HTTPS/WSS TLS, Prometheus exporter, and zero-dependency Python 3.12 script engine.
 
 ## Primary AI References
 
-- [AI-Ready YAML Configuration & Scripting Manual](docs/ai-yaml-config-guide.md): Complete serde-verified YAML schemas (`project.yaml`, `runtime.yaml`, `profiles/*.yaml`, `devices.yaml`, `udts.yaml`, `instances.yaml`, `tags.yaml`), multi-profile overlays, TDengine multi-supertable (narrow + UDT wide) & cross-sink routing, OPC UA / S7CommPlus / Modbus TCP address formats, 6-stage derived tag pipeline, Python 3.12 SDK contract, and anti-hallucination rules.
+- [AI-Ready YAML Configuration & Scripting Manual](docs/ai-yaml-config-guide.md): Complete serde-verified YAML schemas (`project.yaml`, `runtime.yaml`, `profiles/*.yaml`, `devices.yaml`, `udts.yaml`, `instances.yaml`, `tags.yaml`), multi-profile overlays, live YAML hot-reload (`POST /api/v1/config/reload` & `SIGHUP`), TDengine multi-supertable (narrow + UDT wide) & ClickHouse/QuestDB/InfluxDB routing, OPC UA / S7CommPlus / Modbus TCP & RTU address formats, 6-stage derived tag pipeline, Python 3.12 SDK contract, and anti-hallucination rules.
 - [README](README.md): Bilingual project overview, architecture, quick start, real `bench-1m` benchmarks, and deployment guide.
 - [Starter YAML Project](examples/starter-line/project.yaml): Validated multi-protocol workshop YAML example (`suremimi config validate examples/starter-line`).
 - [Python Analytics Script Example](python/sdk/examples/oven_secondary_analytics.py): Zero-dependency Python 3.12 script demonstrating `@memory_tag`, `derived_tag`, `@on_tag_change`, and `@schedule`.

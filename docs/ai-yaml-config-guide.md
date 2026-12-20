@@ -130,10 +130,15 @@ Top-level value MUST be a YAML list (`- name: ...`).
   - **Direct DB + LID**: `db:101:lid:1,2` or `rid:0x8A0E0001:lid:10`
   - **Classic Non-Optimized DB Raw Byte Slice**: `db:10:bytes:0:16`
 
-#### C. Modbus TCP (`driver: "modbus"`)
-- **`endpoint`**: `10.10.10.150:502`, `modbus://10.10.10.150:502`, or `modbus+tcp://10.10.10.150:502` (default port `502`)
+#### C. Modbus TCP / RTU-over-TCP / RTU Serial (`driver: "modbus"`)
+- **`endpoint`**:
+  - Standard Modbus TCP: `10.10.10.150:502`, `modbus://10.10.10.150:502`, or `modbus+tcp://10.10.10.150:502` (default port `502`)
+  - Modbus RTU-over-TCP (RS-485 Ethernet gateways): `modbus+rtu-tcp://10.10.10.150:4001` or `rtu-tcp://10.10.10.150:4001`
+  - Direct Modbus RTU Serial (Linux/Unix): `modbus+rtu:///dev/ttyUSB0?baud=9600&parity=N&stop_bits=1`
 - **`params`**:
   - `unit_id`: `"1"` (default `1`, range `0..=255`)
+  - `framing`: optional `"tcp"` (default) or `"rtu_over_tcp"`
+  - `baud_rate` / `parity` (`"N"` | `"E"` | `"O"`) / `stop_bits` (`"1"` | `"2"`): for `modbus+rtu://` serial devices
   - `max_gap`: Register coalescing gap limit (default `"8"`)
   - `max_registers_per_pdu`: `1..=125`
   - `max_coils_per_pdu`: `1..=2000`
@@ -347,9 +352,13 @@ server:
   wal_dir: "./.suremimi-wal"
   read_only: false
   disable_python_worker: false
+  # Optional native HTTPS / WSS TLS termination (PEM cert chain + private key):
+  # tls_cert: "/etc/suremimi/tls/server.crt"
+  # tls_key: "/etc/suremimi/tls/server.key"
 
 historian:
-  sink: "tdengine"                    # memory | tdengine | questdb | influxdb
+  sink: "tdengine"                    # memory | tdengine | questdb | influxdb | clickhouse
+  wal_max_total_bytes: 1073741824     # 1 GiB FIFO ring disk quota (0 = unlimited)
   enable_sdt: true
   sdt_deviation: 0.15
   sdt_max_interval_ms: 10000
@@ -447,15 +456,18 @@ suremimi serve \
 
 | Subsystem | Key CLI Flags / Env Vars | Endpoints / Topics |
 | :--- | :--- | :--- |
-| **Security** | `--api-token` (`SUREMIMI_API_TOKEN`), `--read-only` (`SUREMIMI_READ_ONLY`), `--allow-anonymous-lan` | `Authorization: Bearer`, `X-API-Key`, or `?token=` (`/health` open) |
-| **Historian** | `--historian-sink memory\|tdengine\|questdb\|influxdb` (`SUREMIMI_HISTORIAN_SINK`) | `GET /api/v1/historian/stats`, `GET /api/v1/historian/query` |
-| **TDengine** | `--tdengine-url`, `--tdengine-db`, `--tdengine-user`, `--tdengine-pass`, `--tdengine-supertable` | Auto-creates DB & super-table via `/rest/sql` |
-| **QuestDB** | `--questdb-url` (`http://host:9000/write` or `tcp://host:9009`), `--questdb-token`, `--questdb-measurement` | Nanosecond ILP HTTP/TCP |
-| **InfluxDB v2/v3** | `--influxdb-url`, `--influxdb-org`, `--influxdb-bucket`, `--influxdb-token`, `--influxdb-measurement` | `POST /api/v2/write?org=...&bucket=...&precision=ns` (`Authorization: Token`) |
-| **MQTT (JSON)** | `--mqtt-url mqtt://host:1883 --mqtt-format json --mqtt-topic-prefix suremimi/plant` | `{prefix}/{tag_path}` + retained `{prefix}/_status/{instance_id}` |
-| **Sparkplug B** | `--mqtt-url mqtt://host:1883 --mqtt-format sparkplug_b --mqtt-group-id G --mqtt-node-id N` | `spBv1.0/{G}/NBIRTH\|NDATA\|NDEATH\|NCMD/{N}` (Protobuf + Rebirth) |
-| **Prometheus** | Built-in | `GET /metrics` (and `/metric` alias, Exposition Format `0.0.4`) |
-| **Binary WS** | Built-in | `ws://host:8091/ws/v1/tags` (`8B "SA" + 23B/Δ`, `subscribe` / `subscribe_all`) |
+| **Security & TLS** | `--api-token` (`SUREMIMI_API_TOKEN`), `--read-only` (`SUREMIMI_READ_ONLY`), `--allow-anonymous-lan`, `--tls-cert` / `--tls-key` (`SUREMIMI_TLS_CERT` / `SUREMIMI_TLS_KEY`) | `Authorization: Bearer`, `X-API-Key`, or `?token=` (`/health` open); native HTTPS/WSS |
+| **Config Hot-Reload** | `--config-dir <DIR>` + `--profile ...` | `POST /api/v1/config/reload` or Unix `SIGHUP` (atomic validate-first) |
+| **Historian & Query** | `--historian-sink memory\|tdengine\|questdb\|influxdb\|clickhouse`, `--wal-max-total-bytes` (`SUREMIMI_WAL_MAX_TOTAL_BYTES`) | `GET /api/v1/historian/stats`, `GET /api/v1/historian/query?tagPath=...&downsample=lttb\|bucket_avg\|bucket_min_max&bucketMs=...` |
+| **TDengine** | `--tdengine-url`, `--tdengine-db`, `--tdengine-user`, `--tdengine-pass`, `--tdengine-supertable` | Auto-creates DB & super-table via `/rest/sql`; supports direct TSDB read queries |
+| **QuestDB** | `--questdb-url` (`http://host:9000/write` or `tcp://host:9009`), `--questdb-token`, `--questdb-measurement` | Nanosecond ILP HTTP/TCP write + `/exec` SQL read |
+| **InfluxDB v2/v3** | `--influxdb-url`, `--influxdb-org`, `--influxdb-bucket`, `--influxdb-token`, `--influxdb-measurement` | `POST /api/v2/write` or `/api/v3/write_lp` + Flux / SQL read |
+| **ClickHouse** | `--clickhouse-url`, `--clickhouse-db`, `--clickhouse-table`, `--clickhouse-user`, `--clickhouse-pass` | Auto `MergeTree` DDL + `JSONEachRow` batch write & SQL read |
+| **MQTT (JSON / TLS)** | `--mqtt-url mqtt(s)://host:1883\|8883 --mqtt-format json`, `--mqtt-ca-cert`, `--mqtt-insecure-tls` | `{prefix}/{tag_path}` + retained `{prefix}/_status/{instance_id}` |
+| **Sparkplug B** | `--mqtt-url mqtt(s)://... --mqtt-format sparkplug_b --mqtt-group-id G --mqtt-node-id N`, `--mqtt-allow-write-back` | `spBv1.0/{G}/NBIRTH\|NDATA\|NDEATH\|NCMD\|DCMD/{N}` (Protobuf + Rebirth + opt-in write-back) |
+| **GAN Dual-Homed HA** | `--augen-url url1,url2` (`SUREMIMI_AUGEN_URLS` / `upstream.augen_urls`), `--gan-token` | Incremental/chunked catalog sync + Active-Active multi-gateway reverse WS tunnels |
+| **Prometheus** | Built-in | `GET /metrics` (and `/metric` alias, Exposition Format `0.0.4`, incl. WAL quota/eviction) |
+| **Binary WS** | Built-in | `ws(s)://host:8091/ws/v1/tags` (`8B "SA" + 23B/Δ`, `subscribe` / `subscribe_all`) |
 
 ---
 

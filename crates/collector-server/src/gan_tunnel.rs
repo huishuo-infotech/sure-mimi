@@ -40,8 +40,11 @@ pub const DEFAULT_GAN_WS_PATH: &str = "/ws/v1/gan/mimi";
 pub const DEFAULT_RECONNECT_MIN_MS: u64 = 500;
 /// Default maximum reconnect backoff (15 seconds).
 pub const DEFAULT_RECONNECT_MAX_MS: u64 = 15_000;
-/// Periodic catalog refresh interval (5 seconds).
+/// Periodic structural catalog check interval (5 seconds — sends ZERO frames when unchanged).
 pub const CATALOG_REFRESH_INTERVAL_SECS: u64 = 5;
+/// Maximum tag entries per JSON `gan_hello` / `gan_catalog` WebSocket frame to stay well below
+/// WebSocket frame limits even on 100k–1M tag plants.
+pub const GAN_CATALOG_CHUNK_SIZE: usize = 5_000;
 /// Persisted node key filename stored inside `wal_dir`.
 pub const NODE_KEY_FILENAME: &str = "mimi-node-key.txt";
 
@@ -140,7 +143,7 @@ pub struct GanHelloAckMsg {
     pub message: Option<String>,
 }
 
-/// Periodic or post-mutation tag catalog refresh sent from SureMimi to SureAugen.
+/// Incremental or chunked tag catalog refresh sent from SureMimi to SureAugen.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GanCatalogMsg {
     #[serde(rename = "type")]
@@ -148,7 +151,19 @@ pub struct GanCatalogMsg {
     pub instance_id: String,
     pub tag_prefix: Option<String>,
     pub current_seq: u64,
+    #[serde(default)]
+    pub incremental: bool,
+    #[serde(default)]
+    pub chunk_index: usize,
+    #[serde(default = "default_total_chunks")]
+    pub total_chunks: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_paths: Vec<String>,
     pub catalog: Vec<GanCatalogItem>,
+}
+
+fn default_total_chunks() -> usize {
+    1
 }
 
 /// Reverse HTTP-over-WS RPC request sent from SureAugen to SureMimi.
@@ -504,10 +519,145 @@ async fn recv_opt(rx: &mut Option<mpsc::Receiver<Bytes>>) -> Option<Bytes> {
     }
 }
 
-fn update_status(state: &CollectorState, f: impl FnOnce(&mut GanTunnelStatus)) {
-    let mut guard = state.gan_tunnel_status.write();
-    if let Some(status) = guard.as_mut() {
-        f(status);
+/// Tracks previously advertised catalog structural signatures so steady-state GAN sessions
+/// send zero catalog frames when only tag values change (values stream over 23B binary WS),
+/// and emit only incremental deltas when tags are added, reconfigured, or removed.
+#[derive(Clone, Debug, Default)]
+pub struct GanCatalogTracker {
+    /// `path -> (tag_id, kind_u8, data_type_u8, unit, alias)`
+    entries: std::collections::HashMap<String, (u32, u8, u8, String, String)>,
+}
+
+impl GanCatalogTracker {
+    fn sig(item: &GanCatalogItem) -> (u32, u8, u8, String, String) {
+        let kind_u8 = match item.kind {
+            TagKind::Device => 0,
+            TagKind::Memory => 1,
+            TagKind::Derived => 2,
+        };
+        let dt_u8 = item.data_type as u8;
+        (
+            item.tag_id.raw(),
+            kind_u8,
+            dt_u8,
+            item.unit.clone(),
+            item.alias.clone(),
+        )
+    }
+
+    /// Record a full catalog snapshot as advertised.
+    pub fn reset_from(&mut self, items: &[GanCatalogItem]) {
+        self.entries.clear();
+        self.entries.reserve(items.len());
+        for item in items {
+            self.entries.insert(item.path.clone(), Self::sig(item));
+        }
+    }
+
+    /// Compute `(changed_or_added_items, removed_paths)` relative to the last advertised catalog,
+    /// updating the tracker in place. Returns empty vecs when structure is unchanged.
+    pub fn diff_and_update(
+        &mut self,
+        current: Vec<GanCatalogItem>,
+    ) -> (Vec<GanCatalogItem>, Vec<String>) {
+        let mut seen = std::collections::HashSet::with_capacity(current.len());
+        let mut changed = Vec::new();
+        for item in current {
+            let sig = Self::sig(&item);
+            seen.insert(item.path.clone());
+            let is_changed = self.entries.get(&item.path) != Some(&sig);
+            if is_changed {
+                self.entries.insert(item.path.clone(), sig);
+                changed.push(item);
+            }
+        }
+        let mut removed = Vec::new();
+        self.entries.retain(|path, _| {
+            if seen.contains(path) {
+                true
+            } else {
+                removed.push(path.clone());
+                false
+            }
+        });
+        (changed, removed)
+    }
+}
+
+/// Split a catalog slice into bounded [`GanCatalogMsg`] chunks of at most `chunk_size` items.
+pub fn build_chunked_catalog_msgs(
+    instance_id: &str,
+    tag_prefix: Option<&str>,
+    current_seq: u64,
+    items: Vec<GanCatalogItem>,
+    removed_paths: Vec<String>,
+    incremental: bool,
+    chunk_size: usize,
+) -> Vec<GanCatalogMsg> {
+    let cap = chunk_size.max(1);
+    if items.is_empty() && removed_paths.is_empty() {
+        return Vec::new();
+    }
+    if items.is_empty() {
+        return vec![GanCatalogMsg {
+            msg_type: "gan_catalog".to_string(),
+            instance_id: instance_id.to_string(),
+            tag_prefix: tag_prefix.map(str::to_owned),
+            current_seq,
+            incremental,
+            chunk_index: 0,
+            total_chunks: 1,
+            removed_paths,
+            catalog: Vec::new(),
+        }];
+    }
+    let total_chunks = items.len().div_ceil(cap);
+    let mut msgs = Vec::with_capacity(total_chunks);
+    let mut iter = items.into_iter();
+    for chunk_index in 0..total_chunks {
+        let chunk: Vec<GanCatalogItem> = iter.by_ref().take(cap).collect();
+        let rem = if chunk_index == 0 {
+            removed_paths.clone()
+        } else {
+            Vec::new()
+        };
+        msgs.push(GanCatalogMsg {
+            msg_type: "gan_catalog".to_string(),
+            instance_id: instance_id.to_string(),
+            tag_prefix: tag_prefix.map(str::to_owned),
+            current_seq,
+            incremental,
+            chunk_index,
+            total_chunks,
+            removed_paths: rem,
+            catalog: chunk,
+        });
+    }
+    msgs
+}
+
+fn update_status(
+    state: &CollectorState,
+    status_key: &str,
+    f: impl FnOnce(&mut GanTunnelStatus),
+) {
+    let updated = {
+        let mut map = state.gan_tunnel_statuses.write();
+        if let Some(status) = map.get_mut(status_key) {
+            f(status);
+            Some(status.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(st) = updated {
+        let mut primary = state.gan_tunnel_status.write();
+        if primary
+            .as_ref()
+            .is_none_or(|p| p.augen_url == status_key)
+        {
+            *primary = Some(st);
+        }
     }
 }
 
@@ -523,7 +673,7 @@ pub fn spawn_gan_tunnel(
         .cloned()
         .unwrap_or_else(|_| config.augen_url.clone());
 
-    *state.gan_tunnel_status.write() = Some(GanTunnelStatus {
+    let init_status = GanTunnelStatus {
         connected: false,
         approved: false,
         approval_status: "CONNECTING".to_string(),
@@ -532,14 +682,24 @@ pub fn spawn_gan_tunnel(
         tx_frames: 0,
         rpc_handled: 0,
         last_error: None,
-    });
+    };
+    state
+        .gan_tunnel_statuses
+        .write()
+        .insert(display_url.clone(), init_status.clone());
+    {
+        let mut primary = state.gan_tunnel_status.write();
+        if primary.is_none() {
+            *primary = Some(init_status);
+        }
+    }
 
     tokio::spawn(async move {
         let ws_url = match normalized_result {
             Ok(url) => url,
             Err(err) => {
                 warn!(%err, raw = %config.augen_url, "invalid GAN augen_url; tunnel not started");
-                update_status(&state, |s| {
+                update_status(&state, &display_url, |s| {
                     s.connected = false;
                     s.approved = false;
                     s.approval_status = "ERROR".to_string();
@@ -555,7 +715,7 @@ pub fn spawn_gan_tunnel(
         let mut last_seq: u64 = 0;
 
         loop {
-            update_status(&state, |s| {
+            update_status(&state, &display_url, |s| {
                 s.connected = false;
                 s.approved = false;
                 if s.approval_status != "QUARANTINED" {
@@ -563,7 +723,16 @@ pub fn spawn_gan_tunnel(
                 }
             });
 
-            match run_gan_session(&state, &config, &ws_url, &fingerprint, &mut last_seq).await {
+            match run_gan_session(
+                &state,
+                &config,
+                &ws_url,
+                &display_url,
+                &fingerprint,
+                &mut last_seq,
+            )
+            .await
+            {
                 SessionOutcome::Disconnected {
                     was_approved,
                     reason,
@@ -578,7 +747,7 @@ pub fn spawn_gan_tunnel(
                         last_seq,
                         "GAN tunnel disconnected; scheduling reconnect"
                     );
-                    update_status(&state, |s| {
+                    update_status(&state, &display_url, |s| {
                         s.connected = false;
                         s.approved = false;
                         s.approval_status = "DISCONNECTED".to_string();
@@ -592,7 +761,7 @@ pub fn spawn_gan_tunnel(
                         backoff_ms,
                         "GAN node quarantined by SureAugen; backing off before retry"
                     );
-                    update_status(&state, |s| {
+                    update_status(&state, &display_url, |s| {
                         s.connected = false;
                         s.approved = false;
                         s.approval_status = "QUARANTINED".to_string();
@@ -611,6 +780,7 @@ async fn run_gan_session(
     state: &CollectorState,
     config: &GanTunnelConfig,
     ws_url: &str,
+    status_key: &str,
     fingerprint: &str,
     last_seq: &mut u64,
 ) -> SessionOutcome {
@@ -661,7 +831,7 @@ async fn run_gan_session(
         "GAN outbound tunnel TCP/WS connected; sending gan_hello"
     );
 
-    update_status(state, |s| {
+    update_status(state, status_key, |s| {
         s.connected = true;
         s.approved = false;
         s.approval_status = "HANDSHAKING".to_string();
@@ -670,9 +840,20 @@ async fn run_gan_session(
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    // 1. Send `gan_hello` with full catalog + fingerprint + token + tag_prefix + last_seq
-    let initial_catalog = build_gan_catalog(state);
-    let mut last_catalog_count = initial_catalog.len();
+    // 1. Send `gan_hello` with bounded first catalog chunk + fingerprint + token + tag_prefix + last_seq.
+    //    Any overflow items beyond `GAN_CATALOG_CHUNK_SIZE` are streamed immediately upon approval
+    //    so 100k–1M tag plants never exceed WebSocket single-frame limits.
+    let mut full_initial = build_gan_catalog(state);
+    let mut catalog_tracker = GanCatalogTracker::default();
+    catalog_tracker.reset_from(&full_initial);
+    let pending_initial_overflow: Vec<GanCatalogItem> =
+        if full_initial.len() > GAN_CATALOG_CHUNK_SIZE {
+            full_initial.split_off(GAN_CATALOG_CHUNK_SIZE)
+        } else {
+            Vec::new()
+        };
+    let mut overflow_to_send = Some(pending_initial_overflow);
+
     let hello = GanHelloMsg {
         msg_type: "gan_hello".to_string(),
         protocol_version: 1,
@@ -685,7 +866,7 @@ async fn run_gan_session(
         token: token_clean,
         tag_prefix: config.tag_prefix.clone(),
         last_seq: *last_seq,
-        catalog: initial_catalog,
+        catalog: full_initial,
     };
 
     let hello_json = match serde_json::to_string(&hello) {
@@ -729,7 +910,7 @@ async fn run_gan_session(
                             };
                         }
                         *last_seq = (*last_seq).max(state.subscription_hub.current_seq());
-                        update_status(state, |s| {
+                        update_status(state, status_key, |s| {
                             s.tx_frames = s.tx_frames.saturating_add(1);
                         });
                     }
@@ -750,27 +931,31 @@ async fn run_gan_session(
                                 reason: format!("failed to send gan_rpc_res: {err}"),
                             };
                         }
-                        update_status(state, |s| {
+                        update_status(state, status_key, |s| {
                             s.rpc_handled = s.rpc_handled.saturating_add(1);
                         });
                     }
                     if refresh_catalog {
-                        let catalog = build_gan_catalog(state);
-                        last_catalog_count = catalog.len();
+                        let current = build_gan_catalog(state);
+                        let (changed, removed) = catalog_tracker.diff_and_update(current);
                         secs_since_catalog = 0;
-                        let msg = GanCatalogMsg {
-                            msg_type: "gan_catalog".to_string(),
-                            instance_id: state.identity.instance_id.clone(),
-                            tag_prefix: config.tag_prefix.clone(),
-                            current_seq: state.subscription_hub.current_seq(),
-                            catalog,
-                        };
-                        if let Ok(json) = serde_json::to_string(&msg) {
-                            if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
-                                return SessionOutcome::Disconnected {
-                                    was_approved: approved,
-                                    reason: format!("failed to send post-RPC gan_catalog: {err}"),
-                                };
+                        let chunks = build_chunked_catalog_msgs(
+                            &state.identity.instance_id,
+                            config.tag_prefix.as_deref(),
+                            state.subscription_hub.current_seq(),
+                            changed,
+                            removed,
+                            true,
+                            GAN_CATALOG_CHUNK_SIZE,
+                        );
+                        for msg in chunks {
+                            if let Ok(json) = serde_json::to_string(&msg) {
+                                if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
+                                    return SessionOutcome::Disconnected {
+                                        was_approved: approved,
+                                        reason: format!("failed to send post-RPC gan_catalog: {err}"),
+                                    };
+                                }
                             }
                         }
                     }
@@ -778,25 +963,29 @@ async fn run_gan_session(
             }
             _ = catalog_ticker.tick(), if approved => {
                 secs_since_catalog = secs_since_catalog.saturating_add(1);
-                let (d, m, dr) = state.tag_kind_counts();
-                let current_count = d + m + dr;
-                if secs_since_catalog >= CATALOG_REFRESH_INTERVAL_SECS || current_count != last_catalog_count {
-                    let catalog = build_gan_catalog(state);
-                    last_catalog_count = catalog.len();
+                if secs_since_catalog >= CATALOG_REFRESH_INTERVAL_SECS {
                     secs_since_catalog = 0;
-                    let msg = GanCatalogMsg {
-                        msg_type: "gan_catalog".to_string(),
-                        instance_id: state.identity.instance_id.clone(),
-                        tag_prefix: config.tag_prefix.clone(),
-                        current_seq: state.subscription_hub.current_seq(),
-                        catalog,
-                    };
-                    if let Ok(json) = serde_json::to_string(&msg) {
-                        if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
-                            return SessionOutcome::Disconnected {
-                                was_approved: approved,
-                                reason: format!("failed to send periodic gan_catalog: {err}"),
-                            };
+                    let current = build_gan_catalog(state);
+                    let (changed, removed) = catalog_tracker.diff_and_update(current);
+                    if !changed.is_empty() || !removed.is_empty() {
+                        let chunks = build_chunked_catalog_msgs(
+                            &state.identity.instance_id,
+                            config.tag_prefix.as_deref(),
+                            state.subscription_hub.current_seq(),
+                            changed,
+                            removed,
+                            true,
+                            GAN_CATALOG_CHUNK_SIZE,
+                        );
+                        for msg in chunks {
+                            if let Ok(json) = serde_json::to_string(&msg) {
+                                if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
+                                    return SessionOutcome::Disconnected {
+                                        was_approved: approved,
+                                        reason: format!("failed to send incremental gan_catalog: {err}"),
+                                    };
+                                }
+                            }
                         }
                     }
                 }
@@ -857,7 +1046,7 @@ async fn run_gan_session(
                                     );
                                     let first_approval = !approved;
                                     approved = true;
-                                    update_status(state, |s| {
+                                    update_status(state, status_key, |s| {
                                         s.connected = true;
                                         s.approved = true;
                                         s.approval_status = "APPROVED".to_string();
@@ -865,6 +1054,30 @@ async fn run_gan_session(
                                     });
 
                                     if first_approval {
+                                        if let Some(overflow) = overflow_to_send.take() {
+                                            if !overflow.is_empty() {
+                                                let chunks = build_chunked_catalog_msgs(
+                                                    &state.identity.instance_id,
+                                                    config.tag_prefix.as_deref(),
+                                                    state.subscription_hub.current_seq(),
+                                                    overflow,
+                                                    Vec::new(),
+                                                    true,
+                                                    GAN_CATALOG_CHUNK_SIZE,
+                                                );
+                                                for msg in chunks {
+                                                    if let Ok(json) = serde_json::to_string(&msg) {
+                                                        if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
+                                                            return SessionOutcome::Disconnected {
+                                                                was_approved: true,
+                                                                reason: format!("failed to send overflow gan_catalog chunk: {err}"),
+                                                            };
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
                                         let (cid, rx) = state.subscription_hub.register_client(256);
                                         state.subscription_hub.subscribe_all(cid);
                                         hub_rx = Some(rx);
@@ -885,28 +1098,32 @@ async fn run_gan_session(
                                                         reason: format!("failed to send replay frame: {err}"),
                                                     };
                                                 }
-                                                update_status(state, |s| {
+                                                update_status(state, status_key, |s| {
                                                     s.tx_frames = s.tx_frames.saturating_add(1);
                                                 });
                                             }
                                             *last_seq = (*last_seq).max(replay.current_seq);
                                             if replay.gap {
                                                 let catalog = build_gan_catalog(state);
-                                                last_catalog_count = catalog.len();
+                                                catalog_tracker.reset_from(&catalog);
                                                 secs_since_catalog = 0;
-                                                let msg = GanCatalogMsg {
-                                                    msg_type: "gan_catalog".to_string(),
-                                                    instance_id: state.identity.instance_id.clone(),
-                                                    tag_prefix: config.tag_prefix.clone(),
-                                                    current_seq: replay.current_seq,
+                                                let chunks = build_chunked_catalog_msgs(
+                                                    &state.identity.instance_id,
+                                                    config.tag_prefix.as_deref(),
+                                                    replay.current_seq,
                                                     catalog,
-                                                };
-                                                if let Ok(json) = serde_json::to_string(&msg) {
-                                                    if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
-                                                        return SessionOutcome::Disconnected {
-                                                            was_approved: true,
-                                                            reason: format!("failed to send gap-recovery gan_catalog: {err}"),
-                                                        };
+                                                    Vec::new(),
+                                                    false,
+                                                    GAN_CATALOG_CHUNK_SIZE,
+                                                );
+                                                for msg in chunks {
+                                                    if let Ok(json) = serde_json::to_string(&msg) {
+                                                        if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
+                                                            return SessionOutcome::Disconnected {
+                                                                was_approved: true,
+                                                                reason: format!("failed to send gap-recovery gan_catalog: {err}"),
+                                                            };
+                                                        }
                                                     }
                                                 }
                                             }
@@ -926,7 +1143,7 @@ async fn run_gan_session(
                                         message = ?ack.message,
                                         "GAN tunnel awaiting approval; staying connected"
                                     );
-                                    update_status(state, |s| {
+                                    update_status(state, status_key, |s| {
                                         s.connected = true;
                                         s.approved = false;
                                         s.approval_status = display_status;
@@ -977,21 +1194,25 @@ async fn run_gan_session(
                             "gan_catalog_req" => {
                                 if approved {
                                     let catalog = build_gan_catalog(state);
-                                    last_catalog_count = catalog.len();
+                                    catalog_tracker.reset_from(&catalog);
                                     secs_since_catalog = 0;
-                                    let msg = GanCatalogMsg {
-                                        msg_type: "gan_catalog".to_string(),
-                                        instance_id: state.identity.instance_id.clone(),
-                                        tag_prefix: config.tag_prefix.clone(),
-                                        current_seq: state.subscription_hub.current_seq(),
+                                    let chunks = build_chunked_catalog_msgs(
+                                        &state.identity.instance_id,
+                                        config.tag_prefix.as_deref(),
+                                        state.subscription_hub.current_seq(),
                                         catalog,
-                                    };
-                                    if let Ok(json) = serde_json::to_string(&msg) {
-                                        if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
-                                            return SessionOutcome::Disconnected {
-                                                was_approved: approved,
-                                                reason: format!("failed to send requested gan_catalog: {err}"),
-                                            };
+                                        Vec::new(),
+                                        false,
+                                        GAN_CATALOG_CHUNK_SIZE,
+                                    );
+                                    for msg in chunks {
+                                        if let Ok(json) = serde_json::to_string(&msg) {
+                                            if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
+                                                return SessionOutcome::Disconnected {
+                                                    was_approved: approved,
+                                                    reason: format!("failed to send requested gan_catalog: {err}"),
+                                                };
+                                            }
                                         }
                                     }
                                 }
@@ -1098,5 +1319,57 @@ mod tests {
         assert_eq!(fp1, fp2);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gan_catalog_tracker_emits_zero_frames_on_value_only_changes_and_chunks_deltas() {
+        let mk = |id: u32, path: &str, val: f64, unit: &str| GanCatalogItem {
+            tag_id: TagId::new(id),
+            path: path.to_string(),
+            kind: TagKind::Device,
+            data_type: DataType::F64,
+            unit: unit.to_string(),
+            alias: String::new(),
+            value: TagValue::F64(val),
+            quality: Quality::GOOD,
+            timestamp_ns: 1_700_000_000_000_000_000,
+        };
+
+        let mut tracker = GanCatalogTracker::default();
+        let initial = vec![
+            mk(1, "Plant/L1/T1", 20.0, "C"),
+            mk(2, "Plant/L1/T2", 30.0, "C"),
+        ];
+        tracker.reset_from(&initial);
+
+        // 1. Live value updates must produce ZERO catalog changes (values stream via 23B binary WS)
+        let (changed, removed) = tracker.diff_and_update(vec![
+            mk(1, "Plant/L1/T1", 99.5, "C"),
+            mk(2, "Plant/L1/T2", 102.3, "C"),
+        ]);
+        assert!(changed.is_empty());
+        assert!(removed.is_empty());
+
+        // 2. Structural change (unit changed on T1, T2 removed, T3/T4/T5 added) emits only deltas
+        let (changed, removed) = tracker.diff_and_update(vec![
+            mk(1, "Plant/L1/T1", 99.5, "°C"),
+            mk(3, "Plant/L1/T3", 1.0, "bar"),
+            mk(4, "Plant/L1/T4", 2.0, "bar"),
+            mk(5, "Plant/L1/T5", 3.0, "bar"),
+        ]);
+        assert_eq!(changed.len(), 4);
+        assert_eq!(removed, vec!["Plant/L1/T2".to_string()]);
+
+        // 3. Chunk builder splits 4 items into 2 chunks of size 2
+        let msgs = build_chunked_catalog_msgs("mimi-01", None, 42, changed, removed, true, 2);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0].chunk_index, 0);
+        assert_eq!(msgs[0].total_chunks, 2);
+        assert!(msgs[0].incremental);
+        assert_eq!(msgs[0].catalog.len(), 2);
+        assert_eq!(msgs[0].removed_paths, vec!["Plant/L1/T2".to_string()]);
+        assert_eq!(msgs[1].chunk_index, 1);
+        assert_eq!(msgs[1].catalog.len(), 2);
+        assert!(msgs[1].removed_paths.is_empty());
     }
 }

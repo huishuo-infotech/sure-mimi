@@ -46,19 +46,21 @@ pub use fanout::{
     ReplayBatch, SequencedEvent, SequencedPayload, SubscriptionHub, DEFAULT_REPLAY_RING_CAPACITY,
 };
 pub use gan_tunnel::{
-    build_gan_catalog, execute_in_process_rpc, normalize_augen_ws_url,
+    build_chunked_catalog_msgs, build_gan_catalog, execute_in_process_rpc, normalize_augen_ws_url,
     resolve_or_create_node_fingerprint, spawn_gan_tunnel, GanCatalogItem, GanCatalogMsg,
-    GanHelloAckMsg, GanHelloMsg, GanRpcRequestMsg, GanRpcResponseMsg, GanTunnelConfig,
-    GanTunnelStatus, DEFAULT_GAN_WS_PATH, DEFAULT_RECONNECT_MAX_MS, DEFAULT_RECONNECT_MIN_MS,
+    GanCatalogTracker, GanHelloAckMsg, GanHelloMsg, GanRpcRequestMsg, GanRpcResponseMsg,
+    GanTunnelConfig, GanTunnelStatus, DEFAULT_GAN_WS_PATH, DEFAULT_RECONNECT_MAX_MS,
+    DEFAULT_RECONNECT_MIN_MS, GAN_CATALOG_CHUNK_SIZE,
 };
 pub use memory_tags::{
     coerce_tag_value, DeclareMemoryTagRequest, MemoryTagMeta, MemoryTagRegistry,
     MemoryWriteRequest, QualityInput, SingleMemoryWrite, TagKind,
 };
 pub use mqtt_bridge::{
-    build_spb_nbirth_payload, build_spb_ndeath_payload, decode_spb_payload, encode_spb_payload,
-    parse_mqtt_broker_url, spb_datatype, spawn_mqtt_bridge, MqttBridgeConfig, MqttBridgeStatus,
-    MqttPayloadFormat, ParsedBrokerUrl, SpbMetric, SpbPayload, SpbValue, DEFAULT_MQTT_PORT,
+    apply_spb_write_commands, build_mqtt_tls_connector, build_spb_nbirth_payload,
+    build_spb_ndeath_payload, decode_spb_payload, encode_spb_payload, parse_mqtt_broker_url,
+    spb_datatype, spawn_mqtt_bridge, MqttBridgeConfig, MqttBridgeStatus, MqttPayloadFormat,
+    ParsedBrokerUrl, SpbMetric, SpbPayload, SpbValue, DEFAULT_MQTTS_PORT, DEFAULT_MQTT_PORT,
     SPARKPLUG_NAMESPACE,
 };
 pub use prometheus::{render_prometheus_metrics, PROMETHEUS_CONTENT_TYPE};
@@ -73,8 +75,8 @@ pub use scripts::{
     MAX_SCRIPT_TRIGGER_DEPTH, SCRIPT_LOG_CAPACITY,
 };
 pub use state::{
-    CollectorState, CoreHeartbeatMetadata, CoreHeartbeatPayload, DriverStatus,
-    InstanceInfoResponse, NodeIdentity, DEFAULT_HEARTBEAT_INTERVAL,
+    CollectorState, ConfigReloadReport, ConfigReloader, CoreHeartbeatMetadata, CoreHeartbeatPayload,
+    DriverStatus, InstanceInfoResponse, NodeIdentity, DEFAULT_HEARTBEAT_INTERVAL,
 };
 pub use state_store::{
     AppliedSyncRevision, DerivedTagRule, MemoryTagDefinition, MimiStateStore, PersistedState,

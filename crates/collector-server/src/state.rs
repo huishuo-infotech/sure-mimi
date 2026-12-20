@@ -14,6 +14,7 @@ use crate::scripts::{PythonWorkerConfig, ScriptManager};
 use crate::state_store::{
     AppliedSyncRevision, MemoryTagDefinition, MimiStateStore, PersistedState, RestoreSummary,
 };
+use async_trait::async_trait;
 use chrono::Utc;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -23,9 +24,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use suremimi_core_types::{CovEvent, DataType, Quality, TagValue};
-use suremimi_historian::{HistorianPipeline, HistoryPoint, MemorySink, SdtConfig};
+use suremimi_historian::{CachedHistorySink, HistorianPipeline, HistoryPoint, MemorySink, SdtConfig};
 use suremimi_tag_engine::TagEngine;
 use tracing::{debug, info, warn};
+
+/// Result summary returned by `POST /api/v1/config/reload` or `SIGHUP`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigReloadReport {
+    pub reloaded_at_ms: i64,
+    pub config_dir: String,
+    pub profiles: Vec<String>,
+    pub tags_registered: usize,
+    pub drivers_restarted: usize,
+    pub derived_rules_updated: usize,
+}
+
+/// Pluggable callback registered by the CLI runtime to validate and atomically hot-reload
+/// declarative YAML project files (`devices.yaml`, `udts.yaml`, `instances.yaml`, `tags.yaml`,
+/// `profiles/*.yaml`) without restarting the `suremimi` process.
+#[async_trait]
+pub trait ConfigReloader: Send + Sync {
+    async fn reload(&self) -> Result<ConfigReloadReport, String>;
+}
 
 /// Default SureCore Control Plane heartbeat interval (15 seconds).
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
@@ -84,6 +105,8 @@ pub struct InstanceInfoResponse {
     pub active_ws_clients: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gan_tunnel: Option<GanTunnelStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gan_tunnels: Vec<GanTunnelStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mqtt_bridge: Option<MqttBridgeStatus>,
 }
@@ -142,6 +165,7 @@ pub struct CollectorState {
     pub tag_engine: Arc<TagEngine>,
     pub historian: Option<Arc<HistorianPipeline>>,
     pub history_sink: Option<Arc<MemorySink>>,
+    pub history_reader: Option<Arc<CachedHistorySink>>,
     pub historian_sink_name: String,
     pub historian_sink_target: Option<String>,
     pub state_store: Option<Arc<MimiStateStore>>,
@@ -154,7 +178,9 @@ pub struct CollectorState {
     pub driver_statuses: Arc<RwLock<BTreeMap<String, DriverStatus>>>,
     pub applied_revisions: Arc<RwLock<BTreeMap<String, AppliedSyncRevision>>>,
     pub gan_tunnel_status: Arc<RwLock<Option<GanTunnelStatus>>>,
+    pub gan_tunnel_statuses: Arc<RwLock<BTreeMap<String, GanTunnelStatus>>>,
     pub mqtt_bridge_status: Arc<RwLock<Option<MqttBridgeStatus>>>,
+    pub config_reloader: Option<Arc<dyn ConfigReloader>>,
     pub identity: NodeIdentity,
     pub driver_count: usize,
     pub started_at_ms: i64,
@@ -172,6 +198,7 @@ impl CollectorState {
             tag_engine,
             historian: None,
             history_sink: None,
+            history_reader: None,
             historian_sink_name: "memory".to_string(),
             historian_sink_target: None,
             state_store: None,
@@ -184,7 +211,9 @@ impl CollectorState {
             driver_statuses: Arc::new(RwLock::new(BTreeMap::new())),
             applied_revisions: Arc::new(RwLock::new(BTreeMap::new())),
             gan_tunnel_status: Arc::new(RwLock::new(None)),
+            gan_tunnel_statuses: Arc::new(RwLock::new(BTreeMap::new())),
             mqtt_bridge_status: Arc::new(RwLock::new(None)),
+            config_reloader: None,
             identity: NodeIdentity::default(),
             driver_count: 0,
             started_at_ms: Utc::now().timestamp_millis(),
@@ -212,6 +241,20 @@ impl CollectorState {
     /// Attach the queryable in-memory [`MemorySink`] backing `GET /api/v1/historian/query`.
     pub fn with_history_sink(mut self, sink: Arc<MemorySink>) -> Self {
         self.history_sink = Some(sink);
+        self
+    }
+
+    /// Attach a [`CachedHistorySink`] enabling real external TSDB read queries (TDengine,
+    /// QuestDB, InfluxDB, ClickHouse) with automatic offline fallback to the local memory cache.
+    pub fn with_history_reader(mut self, reader: Arc<CachedHistorySink>) -> Self {
+        self.history_sink = Some(Arc::clone(reader.cache()));
+        self.history_reader = Some(reader);
+        self
+    }
+
+    /// Attach a live declarative YAML config hot-reloader for `POST /api/v1/config/reload`.
+    pub fn with_config_reloader(mut self, reloader: Arc<dyn ConfigReloader>) -> Self {
+        self.config_reloader = Some(reloader);
         self
     }
 
@@ -376,14 +419,34 @@ impl CollectorState {
             .unwrap_or(0)
     }
 
-    /// Snapshot live GAN outbound tunnel status (if configured).
+    /// Snapshot primary GAN outbound tunnel status (if configured).
     pub fn gan_tunnel_status(&self) -> Option<GanTunnelStatus> {
-        self.gan_tunnel_status.read().clone()
+        self.gan_tunnel_status
+            .read()
+            .clone()
+            .or_else(|| self.gan_tunnel_statuses.read().values().next().cloned())
+    }
+
+    /// Snapshot all configured GAN outbound tunnel statuses (supports Dual-Homed HA).
+    pub fn gan_tunnel_statuses(&self) -> Vec<GanTunnelStatus> {
+        let map = self.gan_tunnel_statuses.read();
+        if !map.is_empty() {
+            return map.values().cloned().collect();
+        }
+        self.gan_tunnel_status.read().clone().into_iter().collect()
     }
 
     /// Spawn the edge-initiated outgoing full-duplex GAN WebSocket tunnel to SureAugen.
     pub fn spawn_gan_tunnel(&self, config: GanTunnelConfig) -> tokio::task::JoinHandle<()> {
         spawn_gan_tunnel(self.clone(), config)
+    }
+
+    /// Spawn one independent GAN tunnel task per target URL for Active-Active Dual-Homed HA.
+    pub fn spawn_gan_tunnels(&self, configs: Vec<GanTunnelConfig>) -> Vec<tokio::task::JoinHandle<()>> {
+        configs
+            .into_iter()
+            .map(|cfg| spawn_gan_tunnel(self.clone(), cfg))
+            .collect()
     }
 
     /// Snapshot live northbound MQTT / Sparkplug B bridge status (if configured).
@@ -420,6 +483,7 @@ impl CollectorState {
             status: "online".to_string(),
             active_ws_clients: self.subscription_hub.metrics().active_clients,
             gan_tunnel: self.gan_tunnel_status(),
+            gan_tunnels: self.gan_tunnel_statuses(),
             mqtt_bridge: self.mqtt_bridge_status(),
         }
     }

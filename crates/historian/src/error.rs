@@ -20,6 +20,9 @@ pub enum HistorianError {
     #[error("sink `{sink}` write failed: {reason}")]
     SinkWrite { sink: String, reason: String },
 
+    #[error("sink `{sink}` query failed: {reason}")]
+    SinkQuery { sink: String, reason: String },
+
     #[error("invalid historian configuration: {0}")]
     InvalidConfig(String),
 

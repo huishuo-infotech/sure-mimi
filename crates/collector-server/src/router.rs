@@ -31,7 +31,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use suremimi_core_types::{DataType, Quality, TagId, TagValue, Vtq};
-use suremimi_historian::SdtConfig;
+use suremimi_historian::{DownsampleMode, HistoryQueryRequest, HistorySink, SdtConfig};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, warn};
@@ -51,6 +51,7 @@ pub fn build_router(state: CollectorState) -> Router {
         .route("/api/v1/drivers/{*id}", delete(delete_driver_handler))
         .route("/api/v1/historian/stats", get(historian_stats_handler))
         .route("/api/v1/historian/query", get(historian_query_handler))
+        .route("/api/v1/config/reload", post(config_reload_handler))
         // SureCore Control Plane sync receiver
         .route("/api/v1/sync/apply", post(sync_apply_handler))
         .route("/api/v1/sync/status", get(sync_status_handler))
@@ -438,6 +439,12 @@ struct HistorianQueryParams {
     to_ms: Option<i64>,
     #[serde(default = "default_historian_limit")]
     limit: usize,
+    #[serde(default)]
+    downsample: Option<String>,
+    #[serde(default, rename = "bucketMs", alias = "bucket_ms")]
+    bucket_ms: Option<u64>,
+    #[serde(default)]
+    source: Option<String>,
 }
 
 fn default_historian_limit() -> usize {
@@ -461,10 +468,24 @@ pub struct HistorianQueryResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink_target: Option<String>,
     pub query_source: String,
+    pub downsample: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub count: usize,
     pub points: Vec<HistorianQueryPoint>,
+}
+
+async fn config_reload_handler(State(state): State<CollectorState>) -> Response {
+    let Some(reloader) = state.config_reloader.as_ref() else {
+        return api_error(
+            StatusCode::NOT_IMPLEMENTED,
+            "YAML hot-reload is unavailable (start `suremimi serve --config-dir <dir>` to enable)",
+        );
+    };
+    match reloader.reload().await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, format!("config reload failed: {err}")),
+    }
 }
 
 async fn historian_query_handler(
@@ -484,16 +505,62 @@ async fn historian_query_handler(
         );
     }
 
-    let limit = query.limit.clamp(1, 10_000);
-    let raw_points = state
-        .history_sink
-        .as_ref()
-        .map(|sink| sink.query(&tag_path, query.from_ms, query.to_ms, limit))
-        .unwrap_or_default();
+    let downsample = match query.downsample.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => match DownsampleMode::parse(Some(raw)) {
+            Some(mode) => mode,
+            None => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "invalid `downsample` mode `{raw}`: expected none | lttb | bucket_avg | bucket_min_max"
+                    ),
+                );
+            }
+        },
+        _ => DownsampleMode::None,
+    };
 
-    let tag_id = state
-        .tag_engine
-        .lookup(&tag_path)
+    let prefer_cache = matches!(
+        query
+            .source
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("cache") | Some("memory") | Some("memory_cache")
+    );
+
+    let limit = query.limit.clamp(1, 10_000);
+    let looked_up_id = state.tag_engine.lookup(&tag_path);
+    let data_type = looked_up_id.and_then(|id| state.tag_engine.tag_data_type(id));
+
+    let req = HistoryQueryRequest {
+        tag_path: tag_path.clone(),
+        data_type,
+        from_ms: query.from_ms,
+        to_ms: query.to_ms,
+        limit,
+        downsample,
+        bucket_ms: query.bucket_ms,
+    };
+
+    let sink = state.historian_sink_name.clone();
+    let (raw_points, query_source, note) = if let Some(reader) = state.history_reader.as_ref() {
+        reader.query_with_source(&req, prefer_cache).await
+    } else if let Some(mem) = state.history_sink.as_ref() {
+        let pts = mem.query_history(&req).await.unwrap_or_default();
+        let is_external_tsdb = sink != "memory";
+        let qsrc = if is_external_tsdb {
+            "memory_cache".to_string()
+        } else {
+            "memory".to_string()
+        };
+        (pts, qsrc, None)
+    } else {
+        (Vec::new(), "none".to_string(), None)
+    };
+
+    let tag_id = looked_up_id
         .map(|id| id.raw())
         .or_else(|| raw_points.first().map(|pt| pt.tag_id.raw()));
 
@@ -506,23 +573,6 @@ async fn historian_query_handler(
         })
         .collect();
 
-    let sink = state.historian_sink_name.clone();
-    let is_external_tsdb = sink != "memory";
-    let query_source = if state.history_sink.is_none() {
-        "none".to_string()
-    } else if is_external_tsdb {
-        "memory_cache".to_string()
-    } else {
-        "memory".to_string()
-    };
-    let note = if is_external_tsdb {
-        Some(format!(
-            "External `{sink}` TSDB sink is active; returning recent points from local bounded in-memory query cache. Query `{sink}` directly for full long-term retention."
-        ))
-    } else {
-        None
-    };
-
     (
         StatusCode::OK,
         Json(HistorianQueryResponse {
@@ -531,6 +581,7 @@ async fn historian_query_handler(
             sink,
             sink_target: state.historian_sink_target.clone(),
             query_source,
+            downsample: downsample.as_str().to_string(),
             note,
             count: points.len(),
             points,

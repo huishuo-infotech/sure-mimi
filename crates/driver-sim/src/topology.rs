@@ -47,7 +47,7 @@ pub struct TopologyStats {
     pub elapsed: Duration,
 }
 
-/// Populate `engine` with `target_tags` realistic Li Auto-scale UNS paths.
+/// Populate `engine` with `target_tags` realistic automotive-plant-scale UNS paths.
 ///
 /// Path format: `Plant/{Workshop}/L{line:02}/St{station:02}/Eq{eq:02}/{Signal}` (~46 bytes avg).
 pub fn populate_automotive_plant(

@@ -2191,11 +2191,16 @@ name = "suremimi-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "chrono",
  "clap",
  "futures-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "serde_yaml",
  "suremimi-collector-server",
@@ -2209,6 +2214,8 @@ dependencies = [
  "suremimi-storage-config",
  "suremimi-tag-engine",
  "tokio",
+ "tokio-rustls",
+ "tower",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -2218,6 +2225,7 @@ dependencies = [
 name = "suremimi-collector-server"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "axum",
  "bytes",
  "chrono",
@@ -2227,6 +2235,8 @@ dependencies = [
  "reqwest",
  "rhai",
  "rustc-hash",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -2239,11 +2249,13 @@ dependencies = [
  "suremimi-tag-engine",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tower",
  "tower-http",
  "tracing",
  "uuid",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
@@ -2261,6 +2273,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "libc",
  "parking_lot",
  "serde",
  "serde_json",

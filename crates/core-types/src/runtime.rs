@@ -66,6 +66,12 @@ pub struct ServerRuntimeConfig {
     pub no_sim: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sim_interval_ms: Option<u64>,
+    /// Optional PEM certificate chain path to enable native HTTPS / WSS TLS termination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert: Option<String>,
+    /// Optional PEM private key path paired with `tls_cert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key: Option<String>,
 }
 
 impl ServerRuntimeConfig {
@@ -79,6 +85,8 @@ impl ServerRuntimeConfig {
             && self.disable_python_worker.is_none()
             && self.no_sim.is_none()
             && self.sim_interval_ms.is_none()
+            && self.tls_cert.is_none()
+            && self.tls_key.is_none()
     }
 
     pub fn merge_from(&mut self, other: &Self) {
@@ -108,6 +116,12 @@ impl ServerRuntimeConfig {
         }
         if other.sim_interval_ms.is_some() {
             self.sim_interval_ms = other.sim_interval_ms;
+        }
+        if other.tls_cert.is_some() {
+            self.tls_cert = other.tls_cert.clone();
+        }
+        if other.tls_key.is_some() {
+            self.tls_key = other.tls_key.clone();
         }
     }
 
@@ -417,14 +431,88 @@ impl InfluxDbRuntimeConfig {
     }
 }
 
+/// ClickHouse HTTP historian sink settings inside `runtime.yaml`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClickHouseRuntimeConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_create_table: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routing: Vec<HistoryRouteRule>,
+}
+
+impl ClickHouseRuntimeConfig {
+    pub fn is_empty(&self) -> bool {
+        self.url.is_none()
+            && self.database.is_none()
+            && self.table.is_none()
+            && self.username.is_none()
+            && self.password.is_none()
+            && self.auto_create_table.is_none()
+            && self.timeout_ms.is_none()
+            && self.routing.is_empty()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.url.is_some() {
+            self.url = other.url.clone();
+        }
+        if other.database.is_some() {
+            self.database = other.database.clone();
+        }
+        if other.table.is_some() {
+            self.table = other.table.clone();
+        }
+        if other.username.is_some() {
+            self.username = other.username.clone();
+        }
+        if other.password.is_some() {
+            self.password = other.password.clone();
+        }
+        if other.auto_create_table.is_some() {
+            self.auto_create_table = other.auto_create_table;
+        }
+        if other.timeout_ms.is_some() {
+            self.timeout_ms = other.timeout_ms;
+        }
+        if !other.routing.is_empty() {
+            let mut merged = other.routing.clone();
+            merged.extend(self.routing.iter().cloned());
+            self.routing = merged;
+        }
+    }
+
+    pub fn redacted(&self) -> Self {
+        let mut out = self.clone();
+        if out.password.as_deref().is_some_and(|s| !s.is_empty()) {
+            out.password = Some("***".to_string());
+        }
+        out
+    }
+}
+
 /// Historian pipeline & pluggable time-series sink configuration block inside `runtime.yaml`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HistorianRuntimeConfig {
-    /// Active sink backend: `memory` | `tdengine` | `questdb` | `influxdb`.
+    /// Active sink backend: `memory` | `tdengine` | `questdb` | `influxdb` | `clickhouse`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sink: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wal_dir: Option<String>,
+    /// Maximum total bytes across all Disk WAL segments before oldest segments are evicted (`0` = unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wal_max_total_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_sdt: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,7 +523,7 @@ pub struct HistorianRuntimeConfig {
     pub flush_batch_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flush_interval_ms: Option<u64>,
-    /// Shared cross-sink routing rules (TDengine super-table / QuestDB & InfluxDB measurement).
+    /// Shared cross-sink routing rules (TDengine super-table / QuestDB, InfluxDB & ClickHouse table).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routing: Vec<HistoryRouteRule>,
     #[serde(default, skip_serializing_if = "TdengineRuntimeConfig::is_empty")]
@@ -444,12 +532,15 @@ pub struct HistorianRuntimeConfig {
     pub questdb: QuestDbRuntimeConfig,
     #[serde(default, skip_serializing_if = "InfluxDbRuntimeConfig::is_empty")]
     pub influxdb: InfluxDbRuntimeConfig,
+    #[serde(default, skip_serializing_if = "ClickHouseRuntimeConfig::is_empty")]
+    pub clickhouse: ClickHouseRuntimeConfig,
 }
 
 impl HistorianRuntimeConfig {
     pub fn is_empty(&self) -> bool {
         self.sink.is_none()
             && self.wal_dir.is_none()
+            && self.wal_max_total_bytes.is_none()
             && self.enable_sdt.is_none()
             && self.sdt_deviation.is_none()
             && self.sdt_max_interval_ms.is_none()
@@ -459,6 +550,7 @@ impl HistorianRuntimeConfig {
             && self.tdengine.is_empty()
             && self.questdb.is_empty()
             && self.influxdb.is_empty()
+            && self.clickhouse.is_empty()
     }
 
     pub fn merge_from(&mut self, other: &Self) {
@@ -467,6 +559,9 @@ impl HistorianRuntimeConfig {
         }
         if other.wal_dir.is_some() {
             self.wal_dir = other.wal_dir.clone();
+        }
+        if other.wal_max_total_bytes.is_some() {
+            self.wal_max_total_bytes = other.wal_max_total_bytes;
         }
         if other.enable_sdt.is_some() {
             self.enable_sdt = other.enable_sdt;
@@ -491,6 +586,7 @@ impl HistorianRuntimeConfig {
         self.tdengine.merge_from(&other.tdengine);
         self.questdb.merge_from(&other.questdb);
         self.influxdb.merge_from(&other.influxdb);
+        self.clickhouse.merge_from(&other.clickhouse);
     }
 
     pub fn redacted(&self) -> Self {
@@ -498,6 +594,7 @@ impl HistorianRuntimeConfig {
         out.tdengine = out.tdengine.redacted();
         out.questdb = out.questdb.redacted();
         out.influxdb = out.influxdb.redacted();
+        out.clickhouse = out.clickhouse.redacted();
         out
     }
 }
@@ -521,6 +618,15 @@ pub struct MqttRuntimeConfig {
     pub password: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qos: Option<u8>,
+    /// Optional custom CA PEM bundle for `mqtts://` TLS verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    /// Allow self-signed TLS certificates on isolated LAN brokers (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub insecure_skip_verify: Option<bool>,
+    /// Opt-in Sparkplug B `NCMD`/`DCMD` write-back into SureMimi tags/PLCs (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_write_back: Option<bool>,
 }
 
 impl MqttRuntimeConfig {
@@ -533,6 +639,9 @@ impl MqttRuntimeConfig {
             && self.username.is_none()
             && self.password.is_none()
             && self.qos.is_none()
+            && self.ca_cert_path.is_none()
+            && self.insecure_skip_verify.is_none()
+            && self.allow_write_back.is_none()
     }
 
     pub fn merge_from(&mut self, other: &Self) {
@@ -560,6 +669,15 @@ impl MqttRuntimeConfig {
         if other.qos.is_some() {
             self.qos = other.qos;
         }
+        if other.ca_cert_path.is_some() {
+            self.ca_cert_path = other.ca_cert_path.clone();
+        }
+        if other.insecure_skip_verify.is_some() {
+            self.insecure_skip_verify = other.insecure_skip_verify;
+        }
+        if other.allow_write_back.is_some() {
+            self.allow_write_back = other.allow_write_back;
+        }
     }
 
     pub fn redacted(&self) -> Self {
@@ -571,13 +689,16 @@ impl MqttRuntimeConfig {
     }
 }
 
-/// Optional ecosystem upstream links (SureCore Control Plane heartbeat & SureAugen GAN tunnel).
+/// Optional ecosystem upstream links (SureCore Control Plane heartbeat & SureAugen GAN tunnels).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UpstreamRuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub core_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub augen_url: Option<String>,
+    /// Optional multiple SureAugen gateway URLs for Dual-Homed / Active-Active HA GAN tunnels.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub augen_urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gan_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -588,6 +709,7 @@ impl UpstreamRuntimeConfig {
     pub fn is_empty(&self) -> bool {
         self.core_url.is_none()
             && self.augen_url.is_none()
+            && self.augen_urls.is_empty()
             && self.gan_token.is_none()
             && self.gan_tag_prefix.is_none()
     }
@@ -598,6 +720,9 @@ impl UpstreamRuntimeConfig {
         }
         if other.augen_url.is_some() {
             self.augen_url = other.augen_url.clone();
+        }
+        if !other.augen_urls.is_empty() {
+            self.augen_urls = other.augen_urls.clone();
         }
         if other.gan_token.is_some() {
             self.gan_token = other.gan_token.clone();

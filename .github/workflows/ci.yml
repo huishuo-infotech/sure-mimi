@@ -29,4 +29,6 @@ jobs:
           cargo run -p suremimi-cli -- config validate examples/starter-line
           cargo run -p suremimi-cli -- config validate examples/starter-line --profile prod,line-b --print-effective
       - name: Run Python SDK unit tests
-        run: PYTHONPATH=python/sdk python3 -m unittest discover -s python/sdk/tests -p "test_sdk.py" -v
+        run: |
+          PYTHONPATH=python/sdk python3 -m unittest discover -s python/sdk/tests -p "test_sdk.py" -v
+          PYTHONPATH=python/sdk python3 -m unittest discover -s python/sdk/tests -p "test_worker_and_scripts.py" -v

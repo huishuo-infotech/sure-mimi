@@ -2,22 +2,28 @@
 //! QuestDB ILP (HTTP/TCP), InfluxDB v2/v3 Line Protocol (`/api/v2/write` & `/api/v3/write_lp`),
 //! and an in-memory sink with failure injection for deterministic outage recovery tests.
 
+use crate::downsample::{downsample_points, DownsampleMode, HistoryQueryRequest};
 use crate::error::{HistorianError, Result};
 use crate::point::HistoryPoint;
 use crate::router::{HistoryRouter, ResolvedRoute};
 use async_trait::async_trait;
+use chrono::DateTime;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use suremimi_core_types::{
-    DataType, HistoryRouteRule, NarrowValueSchema, SuperTableMode, TagValue,
+    DataType, HistoryRouteRule, NarrowValueSchema, Quality, SuperTableMode, TagId, TagValue,
     TdengineSuperTableSpec, WideColumnSpec,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+
+/// Maximum raw points fetched from an external TSDB before applying server-side downsampling.
+const MAX_EXTERNAL_RAW_FETCH: usize = 50_000;
 
 /// Health snapshot reported by a [`HistorySink`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -27,12 +33,19 @@ pub struct SinkHealth {
     pub detail: Option<String>,
 }
 
-/// Async destination for batches of archived [`HistoryPoint`]s.
+/// Async destination & reader for archived [`HistoryPoint`]s.
 #[async_trait]
 pub trait HistorySink: Send + Sync {
     fn name(&self) -> &str;
     async fn write_batch(&self, points: &[HistoryPoint]) -> Result<()>;
     async fn health(&self) -> SinkHealth;
+    /// Query historical points from this backend (with optional server-side downsampling).
+    async fn query_history(&self, _req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
+        Err(HistorianError::SinkQuery {
+            sink: self.name().to_string(),
+            reason: "history read query is not supported by this sink".to_string(),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +554,59 @@ struct TdengineRestResponse {
     code: i64,
     #[serde(default)]
     desc: Option<String>,
+    #[serde(default)]
+    data: Vec<Vec<JsonValue>>,
+}
+
+impl TdengineSink {
+    /// Build a parameterized-safe `SELECT` SQL query for `req` against the routed super-table.
+    pub fn build_query_sql(&self, req: &HistoryQueryRequest) -> (String, String, bool) {
+        let route = self.router.resolve(&req.tag_path, req.data_type.unwrap_or(DataType::F64));
+        let spec = self.resolve_spec(&route.target);
+        let db = self.effective_db_for(&spec);
+        let stable = sanitize_tdengine_ident(&spec.name);
+        let fetch_limit = effective_fetch_limit(req);
+
+        let mut where_parts = Vec::new();
+        let (select_cols, is_wide) = match spec.mode {
+            SuperTableMode::Wide => {
+                let dummy =
+                    HistoryPoint::new(TagId::new(0), &req.tag_path, TagValue::Null, 0, Quality::GOOD);
+                let (entity_path, member_name) = resolve_entity_and_member(&dummy, &route);
+                let col_name = find_wide_column(&spec.columns, &member_name)
+                    .map(|c| sanitize_tdengine_ident(&c.name))
+                    .unwrap_or_else(|| sanitize_tdengine_ident(&member_name));
+                where_parts.push(format!("`entity_path` = '{}'", escape_sql_string(&entity_path)));
+                where_parts.push(format!("`{col_name}` IS NOT NULL"));
+                (format!("ts, `{col_name}`, quality"), true)
+            }
+            SuperTableMode::Narrow => {
+                where_parts.push(format!("`tag_path` = '{}'", escape_sql_string(&req.tag_path)));
+                let cols = match spec.value_schema {
+                    NarrowValueSchema::Universal => "ts, val, str_val, quality".to_string(),
+                    NarrowValueSchema::Numeric | NarrowValueSchema::Bool => {
+                        "ts, val, quality".to_string()
+                    }
+                    NarrowValueSchema::String => "ts, str_val, quality".to_string(),
+                };
+                (cols, false)
+            }
+        };
+
+        if let Some(from) = req.from_ms {
+            where_parts.push(format!("ts >= {from}"));
+        }
+        if let Some(to) = req.to_ms {
+            where_parts.push(format!("ts <= {to}"));
+        }
+
+        let order = if req.from_ms.is_none() { "DESC" } else { "ASC" };
+        let sql = format!(
+            "SELECT {select_cols} FROM `{db}`.`{stable}` WHERE {} ORDER BY ts {order} LIMIT {fetch_limit}",
+            where_parts.join(" AND ")
+        );
+        (db, sql, is_wide)
+    }
 }
 
 #[async_trait]
@@ -587,6 +653,97 @@ impl HistorySink for TdengineSink {
                 detail: Some(e.to_string()),
             },
         }
+    }
+
+    async fn query_history(&self, req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
+        let (db, sql, is_wide) = self.build_query_sql(req);
+        let route = self.router.resolve(&req.tag_path, req.data_type.unwrap_or(DataType::F64));
+        let spec = self.resolve_spec(&route.target);
+
+        let resp = self
+            .client
+            .post(self.rest_sql_url_for(&db))
+            .basic_auth(&self.config.username, Some(&self.config.password))
+            .body(sql)
+            .send()
+            .await
+            .map_err(|e| HistorianError::SinkQuery { sink: "tdengine".to_string(), reason: format!("TDengine query request failed: {e}") })?;
+
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| HistorianError::SinkQuery { sink: "tdengine".to_string(), reason: format!("TDengine query read failed: {e}") })?;
+        if !status.is_success() {
+            return Err(HistorianError::SinkQuery { sink: "tdengine".to_string(), reason: format!(
+                "TDengine query HTTP {}: {}",
+                status.as_u16(),
+                body
+            ) });
+        }
+
+        let parsed: TdengineRestResponse = serde_json::from_str(&body)
+            .map_err(|e| HistorianError::SinkQuery { sink: "tdengine".to_string(), reason: format!("invalid TDengine JSON response: {e}") })?;
+        if parsed.code != 0 {
+            return Err(HistorianError::SinkQuery { sink: "tdengine".to_string(), reason: format!(
+                "TDengine query error code {}: {}",
+                parsed.code,
+                parsed.desc.unwrap_or_default()
+            ) });
+        }
+
+        let mut points = Vec::with_capacity(parsed.data.len());
+        for row in parsed.data {
+            let Some(ts_ns) = row.first().and_then(parse_json_timestamp_ns) else {
+                continue;
+            };
+            let (value, quality_col) = if is_wide {
+                let val = row.get(1).map(json_to_tag_value).unwrap_or(TagValue::Null);
+                let q = row.get(2);
+                (val, q)
+            } else {
+                match spec.value_schema {
+                    NarrowValueSchema::Universal => {
+                        let num_val = row.get(1).map(json_to_tag_value).unwrap_or(TagValue::Null);
+                        let str_val = row.get(2).map(json_to_tag_value).unwrap_or(TagValue::Null);
+                        let val = if !matches!(num_val, TagValue::Null) {
+                            num_val
+                        } else {
+                            str_val
+                        };
+                        (val, row.get(3))
+                    }
+                    NarrowValueSchema::Numeric
+                    | NarrowValueSchema::Bool
+                    | NarrowValueSchema::String => {
+                        let val = row.get(1).map(json_to_tag_value).unwrap_or(TagValue::Null);
+                        (val, row.get(2))
+                    }
+                }
+            };
+            let quality = quality_col
+                .and_then(|v| v.as_u64())
+                .map(|c| Quality(c as u16))
+                .unwrap_or(Quality::GOOD);
+
+            points.push(HistoryPoint::new(
+                TagId::new(0),
+                req.tag_path.clone(),
+                value,
+                ts_ns,
+                quality,
+            ));
+        }
+
+        if req.from_ms.is_none() {
+            points.reverse();
+        }
+        Ok(downsample_points(
+            points,
+            req.downsample,
+            req.limit,
+            req.bucket_ms,
+        ))
     }
 }
 
@@ -959,6 +1116,113 @@ impl HistorySink for QuestDbSink {
             }
         }
     }
+
+    async fn query_history(&self, req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
+        let exec_url = match &self.config.transport {
+            QuestDbTransport::Http { url, .. } => {
+                let trimmed = url.trim_end_matches('/');
+                if let Some(prefix) = trimmed.strip_suffix("/write") {
+                    format!("{prefix}/exec")
+                } else {
+                    format!("{trimmed}/exec")
+                }
+            }
+            QuestDbTransport::Tcp { addr } => {
+                let host = addr.split(':').next().unwrap_or("127.0.0.1");
+                format!("http://{host}:9000/exec")
+            }
+        };
+
+        let table = self.router.resolve(&req.tag_path, req.data_type.unwrap_or(DataType::F64)).target;
+        let fetch_limit = effective_fetch_limit(req);
+        let mut where_parts = vec![format!("tag_path = '{}'", escape_sql_string(&req.tag_path))];
+        if let Some(from_ms) = req.from_ms {
+            let from_us = from_ms.saturating_mul(1_000);
+            where_parts.push(format!("timestamp >= {from_us}"));
+        }
+        if let Some(to_ms) = req.to_ms {
+            let to_us = to_ms.saturating_mul(1_000);
+            where_parts.push(format!("timestamp <= {to_us}"));
+        }
+        let order = if req.from_ms.is_none() { "DESC" } else { "ASC" };
+        let sql = format!(
+            "SELECT timestamp, tag_id, value_f64, value_i64, value_bool, value_str, quality FROM \"{}\" WHERE {} ORDER BY timestamp {order} LIMIT {fetch_limit}",
+            table.replace('"', "\"\""),
+            where_parts.join(" AND ")
+        );
+
+        let full_url = format!("{exec_url}?query={}", percent_encode_query(&sql));
+        let mut http_req = self.client.get(&full_url);
+        if let QuestDbTransport::Http {
+            auth_token: Some(tok),
+            ..
+        } = &self.config.transport
+        {
+            if !tok.trim().is_empty() {
+                http_req = http_req.header("Authorization", format!("Bearer {}", tok.trim()));
+            }
+        }
+
+        let resp = http_req
+            .send()
+            .await
+            .map_err(|e| HistorianError::SinkQuery { sink: "questdb".to_string(), reason: format!("QuestDB query failed: {e}") })?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| HistorianError::SinkQuery { sink: "questdb".to_string(), reason: format!("QuestDB query read failed: {e}") })?;
+        if !status.is_success() {
+            return Err(HistorianError::SinkQuery { sink: "questdb".to_string(), reason: format!(
+                "QuestDB query HTTP {}: {}",
+                status.as_u16(),
+                body
+            ) });
+        }
+
+        #[derive(Deserialize)]
+        struct QuestDbExecResp {
+            #[serde(default)]
+            dataset: Vec<Vec<JsonValue>>,
+        }
+        let parsed: QuestDbExecResp = serde_json::from_str(&body)
+            .map_err(|e| HistorianError::SinkQuery { sink: "questdb".to_string(), reason: format!("invalid QuestDB JSON response: {e}") })?;
+
+        let mut points = Vec::with_capacity(parsed.dataset.len());
+        for row in parsed.dataset {
+            let Some(ts_ns) = row.first().and_then(parse_json_timestamp_ns) else {
+                continue;
+            };
+            let tag_id = row
+                .get(1)
+                .and_then(|v| v.as_u64())
+                .map(|n| TagId::new(n as u32))
+                .unwrap_or(TagId::new(0));
+            let value = pick_typed_json_value(row.get(2), row.get(3), row.get(4), row.get(5));
+            let quality = row
+                .get(6)
+                .and_then(|v| v.as_u64())
+                .map(|c| Quality(c as u16))
+                .unwrap_or(Quality::GOOD);
+            points.push(HistoryPoint::new(
+                tag_id,
+                req.tag_path.clone(),
+                value,
+                ts_ns,
+                quality,
+            ));
+        }
+
+        if req.from_ms.is_none() {
+            points.reverse();
+        }
+        Ok(downsample_points(
+            points,
+            req.downsample,
+            req.limit,
+            req.bucket_ms,
+        ))
+    }
 }
 
 fn escape_ilp_measurement(s: &str) -> String {
@@ -1166,6 +1430,621 @@ impl HistorySink for InfluxDbSink {
             },
         }
     }
+
+    async fn query_history(&self, req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
+        let base_raw = self.config.endpoint_url.trim().trim_end_matches('/');
+        let is_v3 = base_raw.contains("/api/v3/");
+        let base = base_raw
+            .split_once("/api/")
+            .map(|(prefix, _)| prefix)
+            .unwrap_or(base_raw);
+        let table = self
+            .router
+            .resolve(&req.tag_path, req.data_type.unwrap_or(DataType::F64))
+            .target;
+        let fetch_limit = effective_fetch_limit(req);
+        let tok_opt = self
+            .config
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut points = if is_v3 {
+            let mut where_parts = vec![format!("tag_path = '{}'", escape_sql_string(&req.tag_path))];
+            if let Some(from_ms) = req.from_ms {
+                where_parts.push(format!("time >= to_timestamp_millis({from_ms})"));
+            }
+            if let Some(to_ms) = req.to_ms {
+                where_parts.push(format!("time <= to_timestamp_millis({to_ms})"));
+            }
+            let order = if req.from_ms.is_none() { "DESC" } else { "ASC" };
+            let sql = format!(
+                "SELECT time, tag_id, value_f64, value_i64, value_bool, value_str, quality FROM \"{}\" WHERE {} ORDER BY time {order} LIMIT {fetch_limit}",
+                table.replace('"', "\"\""),
+                where_parts.join(" AND ")
+            );
+            let mut http_req = self
+                .client
+                .post(format!("{base}/api/v3/query_sql"))
+                .json(&serde_json::json!({ "db": self.config.bucket, "q": sql }));
+            if let Some(tok) = tok_opt {
+                http_req = http_req.header("Authorization", format!("Bearer {tok}"));
+            }
+            let resp = http_req
+                .send()
+                .await
+                .map_err(|e| HistorianError::SinkQuery { sink: "influxdb".to_string(), reason: format!("InfluxDB v3 query failed: {e}") })?;
+            let status = resp.status();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| HistorianError::SinkQuery { sink: "influxdb".to_string(), reason: format!("InfluxDB v3 read failed: {e}") })?;
+            if !status.is_success() {
+                return Err(HistorianError::SinkQuery { sink: "influxdb".to_string(), reason: format!(
+                    "InfluxDB v3 query HTTP {}: {}",
+                    status.as_u16(),
+                    body
+                ) });
+            }
+            let rows: Vec<JsonValue> = serde_json::from_str(&body)
+                .map_err(|e| HistorianError::SinkQuery { sink: "influxdb".to_string(), reason: format!("invalid InfluxDB v3 JSON: {e}") })?;
+            let mut out = Vec::with_capacity(rows.len());
+            for row in rows {
+                let Some(ts_ns) = row.get("time").and_then(parse_json_timestamp_ns) else {
+                    continue;
+                };
+                let tag_id = row
+                    .get("tag_id")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| TagId::new(n as u32))
+                    .unwrap_or(TagId::new(0));
+                let value = pick_typed_json_value(
+                    row.get("value_f64"),
+                    row.get("value_i64"),
+                    row.get("value_bool"),
+                    row.get("value_str"),
+                );
+                let quality = row
+                    .get("quality")
+                    .and_then(|v| v.as_u64())
+                    .map(|c| Quality(c as u16))
+                    .unwrap_or(Quality::GOOD);
+                out.push(HistoryPoint::new(
+                    tag_id,
+                    req.tag_path.clone(),
+                    value,
+                    ts_ns,
+                    quality,
+                ));
+            }
+            if req.from_ms.is_none() {
+                out.reverse();
+            }
+            out
+        } else {
+            let start_expr = req
+                .from_ms
+                .map(|ms| format!("time(v: {})", ms.saturating_mul(1_000_000)))
+                .unwrap_or_else(|| "-30d".to_string());
+            let stop_clause = req
+                .to_ms
+                .map(|ms| format!(", stop: time(v: {})", ms.saturating_mul(1_000_000)))
+                .unwrap_or_default();
+            let escaped_bucket = self.config.bucket.replace('"', "\\\"");
+            let escaped_table = table.replace('"', "\\\"");
+            let escaped_path = req.tag_path.replace('"', "\\\"");
+            let flux = format!(
+                "from(bucket: \"{escaped_bucket}\")\n  |> range(start: {start_expr}{stop_clause})\n  |> filter(fn: (r) => r._measurement == \"{escaped_table}\" and r.tag_path == \"{escaped_path}\")\n  |> pivot(rowKey:[\"_time\"], columnKey: [\"_field\"], valueColumn: \"_value\")\n  |> sort(columns: [\"_time\"])\n  |> tail(n: {fetch_limit})"
+            );
+            let url = format!(
+                "{base}/api/v2/query?org={}",
+                percent_encode_query(&self.config.org)
+            );
+            let mut http_req = self
+                .client
+                .post(&url)
+                .header("Content-Type", "application/vnd.flux")
+                .header("Accept", "application/csv")
+                .body(flux);
+            if let Some(tok) = tok_opt {
+                http_req = http_req.header("Authorization", format!("Token {tok}"));
+            }
+            let resp = http_req
+                .send()
+                .await
+                .map_err(|e| HistorianError::SinkQuery { sink: "influxdb".to_string(), reason: format!("InfluxDB v2 query failed: {e}") })?;
+            let status = resp.status();
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| HistorianError::SinkQuery { sink: "influxdb".to_string(), reason: format!("InfluxDB v2 read failed: {e}") })?;
+            if !status.is_success() {
+                return Err(HistorianError::SinkQuery { sink: "influxdb".to_string(), reason: format!(
+                    "InfluxDB v2 query HTTP {}: {}",
+                    status.as_u16(),
+                    body
+                ) });
+            }
+            parse_influx_v2_flux_csv(&body, &req.tag_path)
+        };
+
+        points.sort_by_key(|p| p.timestamp_ns);
+        Ok(downsample_points(
+            points,
+            req.downsample,
+            req.limit,
+            req.bucket_ms,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2c. ClickHouse HTTP Sink (JSONEachRow + Auto MergeTree DDL + SQL Reader)
+// ---------------------------------------------------------------------------
+
+/// Configuration for [`ClickHouseSink`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ClickHouseConfig {
+    /// Base ClickHouse HTTP URL, e.g. `http://127.0.0.1:8123`.
+    pub endpoint_url: String,
+    pub database: String,
+    pub table: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub auto_create_table: bool,
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub routing: Vec<HistoryRouteRule>,
+}
+
+impl Default for ClickHouseConfig {
+    fn default() -> Self {
+        Self {
+            endpoint_url: "http://127.0.0.1:8123".to_string(),
+            database: "default".to_string(),
+            table: "suremimi_telemetry".to_string(),
+            username: "default".to_string(),
+            password: String::new(),
+            auto_create_table: true,
+            timeout_ms: 5_000,
+            routing: Vec::new(),
+        }
+    }
+}
+
+/// ClickHouse HTTP batch sink & reader supporting multi-table routing via [`HistoryRouter`],
+/// lazy `CREATE TABLE IF NOT EXISTS ... ENGINE = MergeTree()`, `JSONEachRow` ingestion, and
+/// SQL `SELECT ... FORMAT JSONEachRow` read queries.
+pub struct ClickHouseSink {
+    config: ClickHouseConfig,
+    client: reqwest::Client,
+    router: Arc<HistoryRouter>,
+    initialized_tables: Mutex<HashSet<String>>,
+}
+
+impl ClickHouseSink {
+    pub fn new(config: ClickHouseConfig) -> Result<Self> {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(config.timeout_ms.max(100)))
+            .build()
+            .map_err(|e| HistorianError::InvalidConfig(format!("reqwest client error: {e}")))?;
+        let router = Arc::new(HistoryRouter::from_expanded_tags(
+            config.table.clone(),
+            config.routing.clone(),
+            &[],
+            HashMap::new(),
+            BTreeMap::new(),
+        ));
+        Ok(Self {
+            config,
+            client,
+            router,
+            initialized_tables: Mutex::new(HashSet::new()),
+        })
+    }
+
+    pub fn with_router(mut self, router: Arc<HistoryRouter>) -> Self {
+        self.router = router;
+        self
+    }
+
+    fn base_url(&self) -> String {
+        self.config.endpoint_url.trim_end_matches('/').to_string()
+    }
+
+    fn auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let req = if !self.config.username.trim().is_empty() {
+            req.header("X-ClickHouse-User", &self.config.username)
+        } else {
+            req
+        };
+        if !self.config.password.is_empty() {
+            req.header("X-ClickHouse-Key", &self.config.password)
+        } else {
+            req
+        }
+    }
+
+    pub fn build_table_ddl(&self, table: &str) -> String {
+        let db = sanitize_tdengine_ident(&self.config.database);
+        let tbl = sanitize_tdengine_ident(table);
+        format!(
+            "CREATE TABLE IF NOT EXISTS `{db}`.`{tbl}` (\
+             ts DateTime64(9, 'UTC'), \
+             tag_id UInt32, \
+             tag_path LowCardinality(String), \
+             value_f64 Nullable(Float64), \
+             value_i64 Nullable(Int64), \
+             value_bool Nullable(UInt8), \
+             value_str Nullable(String), \
+             quality UInt16\
+             ) ENGINE = MergeTree() ORDER BY (tag_path, ts)"
+        )
+    }
+
+    pub fn encode_json_each_row(points: &[HistoryPoint]) -> String {
+        let mut out = String::with_capacity(points.len() * 128);
+        for pt in points {
+            let (vf64, vi64, vbool, vstr) = match &pt.value {
+                TagValue::F64(v) => (Some(*v), None, None, None),
+                TagValue::F32(v) => (Some(f64::from(*v)), None, None, None),
+                TagValue::I64(v) => (None, Some(*v), None, None),
+                TagValue::I32(v) => (None, Some(i64::from(*v)), None, None),
+                TagValue::Bool(b) => (None, None, Some(u8::from(*b)), None),
+                TagValue::Str(s) => (None, None, None, Some(s.as_ref())),
+                TagValue::Null => (None, None, None, None),
+            };
+            let secs = pt.timestamp_ns.div_euclid(1_000_000_000);
+            let nanos = pt.timestamp_ns.rem_euclid(1_000_000_000) as u32;
+            let ts_str = DateTime::from_timestamp(secs, nanos)
+                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S%.9f").to_string())
+                .unwrap_or_else(|| "1970-01-01 00:00:00.000000000".to_string());
+            let row = serde_json::json!({
+                "ts": ts_str,
+                "tag_id": pt.tag_id.raw(),
+                "tag_path": pt.tag_path,
+                "value_f64": vf64,
+                "value_i64": vi64,
+                "value_bool": vbool,
+                "value_str": vstr,
+                "quality": pt.quality.code(),
+            });
+            out.push_str(&row.to_string());
+            out.push('\n');
+        }
+        out
+    }
+
+    async fn ensure_table(&self, table: &str) -> Result<()> {
+        if !self.config.auto_create_table {
+            return Ok(());
+        }
+        if self.initialized_tables.lock().contains(table) {
+            return Ok(());
+        }
+        let ddl = self.build_table_ddl(table);
+        let url = format!(
+            "{}/?database={}",
+            self.base_url(),
+            percent_encode_query(&self.config.database)
+        );
+        let resp = self
+            .auth_headers(self.client.post(&url).body(ddl))
+            .send()
+            .await
+            .map_err(|e| HistorianError::SinkWrite { sink: "clickhouse".to_string(), reason: format!("ClickHouse DDL request failed: {e}") })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HistorianError::SinkWrite { sink: "clickhouse".to_string(), reason: format!(
+                "ClickHouse DDL HTTP {}: {}",
+                status.as_u16(),
+                body
+            ) });
+        }
+        self.initialized_tables.lock().insert(table.to_string());
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl HistorySink for ClickHouseSink {
+    fn name(&self) -> &str {
+        "clickhouse"
+    }
+
+    async fn write_batch(&self, points: &[HistoryPoint]) -> Result<()> {
+        if points.is_empty() {
+            return Ok(());
+        }
+        let mut by_table: BTreeMap<String, Vec<HistoryPoint>> = BTreeMap::new();
+        for pt in points {
+            let table = self.router.resolve(&pt.tag_path, pt.value.data_type()).target;
+            by_table.entry(table).or_default().push(pt.clone());
+        }
+
+        for (table, batch) in by_table {
+            self.ensure_table(&table).await?;
+            let tbl = sanitize_tdengine_ident(&table);
+            let query = format!("INSERT INTO `{tbl}` FORMAT JSONEachRow");
+            let url = format!(
+                "{}/?database={}&query={}",
+                self.base_url(),
+                percent_encode_query(&self.config.database),
+                percent_encode_query(&query)
+            );
+            let payload = Self::encode_json_each_row(&batch);
+            let resp = self
+                .auth_headers(self.client.post(&url).body(payload))
+                .send()
+                .await
+                .map_err(|e| HistorianError::SinkWrite { sink: "clickhouse".to_string(), reason: format!("ClickHouse write failed: {e}") })?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(HistorianError::SinkWrite { sink: "clickhouse".to_string(), reason: format!(
+                    "ClickHouse write HTTP {}: {}",
+                    status.as_u16(),
+                    body
+                ) });
+            }
+        }
+        Ok(())
+    }
+
+    async fn health(&self) -> SinkHealth {
+        let url = format!("{}/ping", self.base_url());
+        match self.client.get(&url).send().await {
+            Ok(resp) if resp.status().is_success() => SinkHealth {
+                sink_name: self.name().to_string(),
+                healthy: true,
+                detail: Some(format!("HTTP {}", resp.status().as_u16())),
+            },
+            Ok(resp) => SinkHealth {
+                sink_name: self.name().to_string(),
+                healthy: false,
+                detail: Some(format!("HTTP {}", resp.status().as_u16())),
+            },
+            Err(e) => SinkHealth {
+                sink_name: self.name().to_string(),
+                healthy: false,
+                detail: Some(e.to_string()),
+            },
+        }
+    }
+
+    async fn query_history(&self, req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
+        let table = sanitize_tdengine_ident(&self.router.resolve(&req.tag_path, req.data_type.unwrap_or(DataType::F64)).target);
+        let fetch_limit = effective_fetch_limit(req);
+        let mut where_parts = vec![format!("tag_path = '{}'", escape_sql_string(&req.tag_path))];
+        if let Some(from_ms) = req.from_ms {
+            where_parts.push(format!("ts >= fromUnixTimestamp64Milli({from_ms})"));
+        }
+        if let Some(to_ms) = req.to_ms {
+            where_parts.push(format!("ts <= fromUnixTimestamp64Milli({to_ms})"));
+        }
+        let order = if req.from_ms.is_none() { "DESC" } else { "ASC" };
+        let sql = format!(
+            "SELECT toUnixTimestamp64Nano(ts) AS ts_ns, tag_id, value_f64, value_i64, value_bool, value_str, quality FROM `{table}` WHERE {} ORDER BY ts {order} LIMIT {fetch_limit} FORMAT JSONEachRow",
+            where_parts.join(" AND ")
+        );
+        let url = format!(
+            "{}/?database={}",
+            self.base_url(),
+            percent_encode_query(&self.config.database)
+        );
+        let resp = self
+            .auth_headers(self.client.post(&url).body(sql))
+            .send()
+            .await
+            .map_err(|e| HistorianError::SinkQuery { sink: "clickhouse".to_string(), reason: format!("ClickHouse query failed: {e}") })?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| HistorianError::SinkQuery { sink: "clickhouse".to_string(), reason: format!("ClickHouse query read failed: {e}") })?;
+        if !status.is_success() {
+            return Err(HistorianError::SinkQuery { sink: "clickhouse".to_string(), reason: format!(
+                "ClickHouse query HTTP {}: {}",
+                status.as_u16(),
+                body
+            ) });
+        }
+
+        let mut points = Vec::new();
+        for line in body.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let row: JsonValue = serde_json::from_str(line).map_err(|e| {
+                HistorianError::SinkQuery { sink: "clickhouse".to_string(), reason: format!("invalid ClickHouse JSONEachRow line: {e}") }
+            })?;
+            let Some(ts_ns) = row
+                .get("ts_ns")
+                .or_else(|| row.get("ts"))
+                .and_then(parse_json_timestamp_ns)
+            else {
+                continue;
+            };
+            let tag_id = row
+                .get("tag_id")
+                .and_then(|v| v.as_u64())
+                .map(|n| TagId::new(n as u32))
+                .unwrap_or(TagId::new(0));
+            let value = pick_typed_json_value(
+                row.get("value_f64"),
+                row.get("value_i64"),
+                row.get("value_bool"),
+                row.get("value_str"),
+            );
+            let quality = row
+                .get("quality")
+                .and_then(|v| v.as_u64())
+                .map(|c| Quality(c as u16))
+                .unwrap_or(Quality::GOOD);
+            points.push(HistoryPoint::new(
+                tag_id,
+                req.tag_path.clone(),
+                value,
+                ts_ns,
+                quality,
+            ));
+        }
+
+        if req.from_ms.is_none() {
+            points.reverse();
+        }
+        Ok(downsample_points(
+            points,
+            req.downsample,
+            req.limit,
+            req.bucket_ms,
+        ))
+    }
+}
+
+fn effective_fetch_limit(req: &HistoryQueryRequest) -> usize {
+    if req.downsample == DownsampleMode::None {
+        req.limit.clamp(1, MAX_EXTERNAL_RAW_FETCH)
+    } else {
+        (req.limit.saturating_mul(16)).clamp(1_000, MAX_EXTERNAL_RAW_FETCH)
+    }
+}
+
+fn parse_json_timestamp_ns(val: &JsonValue) -> Option<i64> {
+    if let Some(n) = val.as_i64() {
+        let abs = n.abs();
+        if abs >= 100_000_000_000_000_000 {
+            return Some(n);
+        } else if abs >= 100_000_000_000_000 {
+            return Some(n.saturating_mul(1_000));
+        } else if abs >= 100_000_000_000 {
+            return Some(n.saturating_mul(1_000_000));
+        } else {
+            return Some(n.saturating_mul(1_000_000_000));
+        }
+    }
+    if let Some(s) = val.as_str() {
+        if let Ok(n) = s.trim().parse::<i64>() {
+            return parse_json_timestamp_ns(&JsonValue::from(n));
+        }
+        if let Ok(dt) = DateTime::parse_from_rfc3339(s.trim()) {
+            return dt.timestamp_nanos_opt();
+        }
+    }
+    None
+}
+
+fn json_to_tag_value(val: &JsonValue) -> TagValue {
+    match val {
+        JsonValue::Null => TagValue::Null,
+        JsonValue::Bool(b) => TagValue::Bool(*b),
+        JsonValue::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if let Ok(i32_v) = i32::try_from(i) {
+                    TagValue::I32(i32_v)
+                } else {
+                    TagValue::I64(i)
+                }
+            } else if let Some(f) = n.as_f64() {
+                TagValue::F64(f)
+            } else {
+                TagValue::Null
+            }
+        }
+        JsonValue::String(s) => TagValue::Str(Arc::from(s.as_str())),
+        other => TagValue::Str(Arc::from(other.to_string().as_str())),
+    }
+}
+
+fn pick_typed_json_value(
+    vf64: Option<&JsonValue>,
+    vi64: Option<&JsonValue>,
+    vbool: Option<&JsonValue>,
+    vstr: Option<&JsonValue>,
+) -> TagValue {
+    if let Some(v) = vf64.filter(|v| !v.is_null()) {
+        if let Some(f) = v.as_f64() {
+            return TagValue::F64(f);
+        }
+    }
+    if let Some(v) = vi64.filter(|v| !v.is_null()) {
+        if let Some(i) = v.as_i64() {
+            return TagValue::I64(i);
+        }
+    }
+    if let Some(v) = vbool.filter(|v| !v.is_null()) {
+        if let Some(b) = v.as_bool() {
+            return TagValue::Bool(b);
+        }
+        if let Some(i) = v.as_i64() {
+            return TagValue::Bool(i != 0);
+        }
+    }
+    if let Some(v) = vstr.filter(|v| !v.is_null()) {
+        if let Some(s) = v.as_str() {
+            return TagValue::Str(Arc::from(s));
+        }
+    }
+    TagValue::Null
+}
+
+fn parse_influx_v2_flux_csv(csv: &str, tag_path: &str) -> Vec<HistoryPoint> {
+    let mut header: Option<Vec<String>> = None;
+    let mut points = Vec::new();
+    for line in csv.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').collect();
+        if header.is_none() || cols.iter().any(|c| *c == "_time") {
+            header = Some(cols.iter().map(|s| (*s).to_string()).collect());
+            continue;
+        }
+        let Some(ref hdr) = header else {
+            continue;
+        };
+        let col_val = |name: &str| -> Option<&str> {
+            hdr.iter()
+                .position(|h| h == name)
+                .and_then(|idx| cols.get(idx).copied())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let Some(ts_ns) = col_val("_time")
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|dt| dt.timestamp_nanos_opt())
+        else {
+            continue;
+        };
+        let tag_id = col_val("tag_id")
+            .and_then(|s| s.parse::<u32>().ok())
+            .map(TagId::new)
+            .unwrap_or(TagId::new(0));
+        let value = if let Some(f) = col_val("value_f64").and_then(|s| s.parse::<f64>().ok()) {
+            TagValue::F64(f)
+        } else if let Some(i) = col_val("value_i64").and_then(|s| s.parse::<i64>().ok()) {
+            TagValue::I64(i)
+        } else if let Some(b) = col_val("value_bool").and_then(|s| s.parse::<bool>().ok()) {
+            TagValue::Bool(b)
+        } else if let Some(s) = col_val("value_str") {
+            TagValue::Str(Arc::from(s))
+        } else {
+            TagValue::Null
+        };
+        let quality = col_val("quality")
+            .and_then(|s| s.parse::<u16>().ok())
+            .map(Quality)
+            .unwrap_or(Quality::GOOD);
+        points.push(HistoryPoint::new(
+            tag_id,
+            tag_path.to_string(),
+            value,
+            ts_ns,
+            quality,
+        ));
+    }
+    points
 }
 
 // ---------------------------------------------------------------------------
@@ -1410,11 +2289,22 @@ impl HistorySink for MemorySink {
             },
         }
     }
+
+    async fn query_history(&self, req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
+        let raw_limit = effective_fetch_limit(req);
+        let raw = self.query(&req.tag_path, req.from_ms, req.to_ms, raw_limit);
+        Ok(downsample_points(
+            raw,
+            req.downsample,
+            req.limit,
+            req.bucket_ms,
+        ))
+    }
 }
 
 /// Composite [`HistorySink`] that delivers every batch to a primary external TSDB sink
-/// (such as [`TdengineSink`] or [`QuestDbSink`]) and mirrors successfully committed points
-/// into a bounded local [`MemorySink`] query cache.
+/// (such as [`TdengineSink`], [`QuestDbSink`], [`InfluxDbSink`], or [`ClickHouseSink`])
+/// and mirrors successfully committed points into a bounded local [`MemorySink`] query cache.
 ///
 /// WAL acknowledgement strictly requires the primary TSDB write to succeed; errors propagate
 /// untouched so the Disk WAL retains unacknowledged frames and backs off with zero data loss.
@@ -1426,6 +2316,40 @@ pub struct CachedHistorySink {
 impl CachedHistorySink {
     pub fn new(primary: Arc<dyn HistorySink>, cache: Arc<MemorySink>) -> Self {
         Self { primary, cache }
+    }
+
+    pub fn primary(&self) -> &Arc<dyn HistorySink> {
+        &self.primary
+    }
+
+    pub fn cache(&self) -> &Arc<MemorySink> {
+        &self.cache
+    }
+
+    /// Query historical points from the backing TSDB when `prefer_cache` is `false`, falling
+    /// back transparently to the local bounded memory cache if the external TSDB is unreachable.
+    /// Returns `(points, query_source, optional_note)`.
+    pub async fn query_with_source(
+        &self,
+        req: &HistoryQueryRequest,
+        prefer_cache: bool,
+    ) -> (Vec<HistoryPoint>, String, Option<String>) {
+        if prefer_cache {
+            let pts = self.cache.query_history(req).await.unwrap_or_default();
+            return (pts, "memory_cache".to_string(), None);
+        }
+
+        match self.primary.query_history(req).await {
+            Ok(pts) => (pts, self.primary.name().to_string(), None),
+            Err(err) => {
+                let pts = self.cache.query_history(req).await.unwrap_or_default();
+                let note = format!(
+                    "External `{}` TSDB query failed ({err}); fell back to local bounded in-memory cache.",
+                    self.primary.name()
+                );
+                (pts, "memory_cache".to_string(), Some(note))
+            }
+        }
     }
 }
 
@@ -1443,6 +2367,11 @@ impl HistorySink for CachedHistorySink {
 
     async fn health(&self) -> SinkHealth {
         self.primary.health().await
+    }
+
+    async fn query_history(&self, req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
+        let (pts, _, _) = self.query_with_source(req, false).await;
+        Ok(pts)
     }
 }
 
@@ -2065,5 +2994,151 @@ mod tests {
         assert!(reqs
             .iter()
             .any(|(h, b)| h.contains("/rest/sql/suremimi_energy ") && b.contains("USING `st_energy`")));
+    }
+
+    #[tokio::test]
+    async fn clickhouse_sink_ddl_write_and_query_with_lttb_and_cached_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for i in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 16384];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                cap_srv.lock().push(raw);
+                let body = if i == 2 {
+                    // Query response: 6 JSONEachRow lines in DESC order (reversed by reader)
+                    [
+                        r#"{"ts_ns":1700000005000000000,"tag_id":1,"value_f64":25.0,"value_i64":null,"value_bool":null,"value_str":null,"quality":49152}"#,
+                        r#"{"ts_ns":1700000004000000000,"tag_id":1,"value_f64":24.0,"value_i64":null,"value_bool":null,"value_str":null,"quality":49152}"#,
+                        r#"{"ts_ns":1700000003000000000,"tag_id":1,"value_f64":99.0,"value_i64":null,"value_bool":null,"value_str":null,"quality":49152}"#,
+                        r#"{"ts_ns":1700000002000000000,"tag_id":1,"value_f64":22.0,"value_i64":null,"value_bool":null,"value_str":null,"quality":49152}"#,
+                        r#"{"ts_ns":1700000001000000000,"tag_id":1,"value_f64":21.0,"value_i64":null,"value_bool":null,"value_str":null,"quality":49152}"#,
+                        r#"{"ts_ns":1700000000000000000,"tag_id":1,"value_f64":20.0,"value_i64":null,"value_bool":null,"value_str":null,"quality":49152}"#,
+                    ]
+                    .join("\n")
+                } else {
+                    String::new()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let ch = Arc::new(
+            ClickHouseSink::new(ClickHouseConfig {
+                endpoint_url: format!("http://{addr}"),
+                database: "factory".into(),
+                table: "telemetry".into(),
+                ..ClickHouseConfig::default()
+            })
+            .unwrap(),
+        );
+        let cache = Arc::new(MemorySink::new());
+        let cached = CachedHistorySink::new(ch, Arc::clone(&cache));
+
+        cached
+            .write_batch(&[HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Line1/Temp",
+                TagValue::F64(20.0),
+                1_700_000_000_000_000_000,
+                Quality::GOOD,
+            )])
+            .await
+            .unwrap();
+
+        let mut req = HistoryQueryRequest::new("Plant/Line1/Temp");
+        req.limit = 4;
+        req.downsample = DownsampleMode::Lttb;
+        let (pts, source, note) = cached.query_with_source(&req, false).await;
+        assert_eq!(source, "clickhouse");
+        assert!(note.is_none());
+        assert_eq!(pts.len(), 4);
+        assert!(pts.iter().any(|p| p.value == TagValue::F64(99.0)));
+
+        srv.await.unwrap();
+        let reqs = captured.lock().clone();
+        assert_eq!(reqs.len(), 3);
+        assert!(reqs[0].contains("CREATE TABLE IF NOT EXISTS"));
+        assert!(reqs[1].contains("INSERT%20INTO"));
+        assert!(reqs[2].contains("FORMAT JSONEachRow"));
+
+        // After server stops, CachedHistorySink must gracefully fall back to memory_cache
+        let (fallback_pts, fb_source, fb_note) = cached.query_with_source(&req, false).await;
+        assert_eq!(fb_source, "memory_cache");
+        assert!(fb_note.is_some());
+        assert_eq!(fallback_pts.len(), 1);
+        assert_eq!(fallback_pts[0].value, TagValue::F64(20.0));
+    }
+
+    #[tokio::test]
+    async fn tdengine_and_questdb_query_history_parse_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let body = if i == 0 {
+                    // TDengine v3 REST JSON response
+                    r#"{"code":0,"column_meta":[["ts","TIMESTAMP",8],["val","DOUBLE",8],["str_val","NCHAR",1024],["quality","INT UNSIGNED",4]],"data":[["2026-12-20T10:00:01.000Z",42.5,null,49152],["2026-12-20T10:00:00.000Z",41.0,null,49152]]}"#
+                } else {
+                    // QuestDB /exec JSON response
+                    r#"{"columns":[{"name":"timestamp","type":"TIMESTAMP"},{"name":"tag_id","type":"LONG"},{"name":"value_f64","type":"DOUBLE"},{"name":"value_i64","type":"LONG"},{"name":"value_bool","type":"BOOLEAN"},{"name":"value_str","type":"STRING"},{"name":"quality","type":"LONG"}],"dataset":[["2026-12-20T10:00:01.000000Z",7,188.5,null,null,null,49152]]}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let td = TdengineSink::new(TdengineConfig {
+            endpoint_url: format!("http://{addr}"),
+            ..TdengineConfig::default()
+        })
+        .unwrap();
+        let td_pts = td
+            .query_history(&HistoryQueryRequest::new("Plant/Line1/Temp"))
+            .await
+            .unwrap();
+        assert_eq!(td_pts.len(), 2);
+        assert_eq!(td_pts[0].value, TagValue::F64(41.0));
+        assert_eq!(td_pts[1].value, TagValue::F64(42.5));
+
+        let qdb = QuestDbSink::new(QuestDbConfig {
+            transport: QuestDbTransport::Http {
+                url: format!("http://{addr}/write"),
+                auth_token: None,
+            },
+            ..QuestDbConfig::default()
+        })
+        .unwrap();
+        let qdb_pts = qdb
+            .query_history(&HistoryQueryRequest::new("Plant/Oven/Temp"))
+            .await
+            .unwrap();
+        assert_eq!(qdb_pts.len(), 1);
+        assert_eq!(qdb_pts[0].value, TagValue::F64(188.5));
+
+        srv.await.unwrap();
     }
 }

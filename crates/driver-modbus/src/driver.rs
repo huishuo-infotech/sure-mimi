@@ -221,17 +221,12 @@ impl IndustrialDriver for ModbusTcpDriver {
 
     async fn connect(&mut self) -> Result<()> {
         let started = Instant::now();
-        let addr = self.validated.socket_addr();
-        let client = ModbusTcpClient::connect(
-            &addr,
-            Duration::from_millis(self.validated.connect_timeout_ms),
-            Duration::from_millis(self.validated.io_timeout_ms),
-        )
-        .await
-        .map_err(|e| {
-            self.record_error(&e.to_string());
-            e
-        })?;
+        let client = ModbusTcpClient::connect_config(&self.validated)
+            .await
+            .map_err(|e| {
+                self.record_error(&e.to_string());
+                e
+            })?;
 
         *self.client.lock().await = Some(client);
         self.connected.store(true, Ordering::Release);

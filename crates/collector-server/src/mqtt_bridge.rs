@@ -19,19 +19,28 @@ use crate::binary_proto::{
     decode_delta_batch, decode_string_delta_batch, FRAME_TYPE_TAG_DELTA_BATCH,
     FRAME_TYPE_TAG_STRING_DELTA_BATCH, HEADER_LEN,
 };
+use crate::drivers::DEFAULT_SOUTHBOUND_WRITE_TIMEOUT;
 use crate::state::CollectorState;
 use bytes::Bytes;
 use chrono::Utc;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::Duration;
 use suremimi_core_types::{DataType, Quality, TagId, TagValue};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
-/// Default MQTT broker port.
+/// Default plain MQTT broker port.
 pub const DEFAULT_MQTT_PORT: u16 = 1883;
+/// Default TLS MQTT (`mqtts://` / `ssl://`) broker port.
+pub const DEFAULT_MQTTS_PORT: u16 = 8883;
 /// Default MQTT keepalive interval in seconds.
 pub const DEFAULT_MQTT_KEEPALIVE_SECS: u16 = 30;
 /// Default minimum reconnect backoff (1s).
@@ -106,6 +115,16 @@ pub struct MqttBridgeConfig {
     pub reconnect_min_ms: u64,
     #[serde(default = "default_reconnect_max_ms")]
     pub reconnect_max_ms: u64,
+    /// Optional custom CA certificate PEM file path for `mqtts://` TLS verification.
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
+    /// Allow self-signed TLS certificates on isolated LAN brokers (default: `false`).
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+    /// Opt-in Sparkplug B `NCMD`/`DCMD` write-back into SureMimi tags/PLCs (default: `false`).
+    /// Always blocked when `CollectorState.read_only` is `true`.
+    #[serde(default)]
+    pub allow_write_back: bool,
 }
 
 fn default_keep_alive_secs() -> u16 {
@@ -136,6 +155,9 @@ impl MqttBridgeConfig {
             keep_alive_secs: DEFAULT_MQTT_KEEPALIVE_SECS,
             reconnect_min_ms: DEFAULT_MQTT_RECONNECT_MIN_MS,
             reconnect_max_ms: DEFAULT_MQTT_RECONNECT_MAX_MS,
+            ca_cert_path: None,
+            insecure_skip_verify: false,
+            allow_write_back: false,
         }
     }
 }
@@ -153,36 +175,43 @@ pub struct MqttBridgeStatus {
     pub publish_errors: u64,
     pub births_sent: u64,
     pub bd_seq: u64,
+    #[serde(default)]
+    pub commands_applied: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
 
-/// Parsed MQTT TCP broker endpoint.
+/// Parsed MQTT TCP/TLS broker endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedBrokerUrl {
     pub host: String,
     pub port: u16,
+    pub use_tls: bool,
     pub username: Option<String>,
     pub password: Option<String>,
     pub sanitized_url: String,
 }
 
-/// Parse `mqtt://[user:pass@]host[:port]`, `tcp://host[:port]`, or `host[:port]`.
+/// Parse `mqtt://[user:pass@]host[:port]`, `mqtts://[user:pass@]host[:port]`, `ssl://...`,
+/// `tcp://host:port`, or `host[:port]`.
 pub fn parse_mqtt_broker_url(raw: &str) -> Result<ParsedBrokerUrl, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("MQTT broker URL must not be empty".to_string());
     }
-    if trimmed.starts_with("mqtts://") || trimmed.starts_with("ssl://") {
-        return Err(
-            "mqtts:// TLS is not enabled in this build; use mqtt:// over a trusted LAN/VPN or local TLS proxy"
-                .to_string(),
-        );
-    }
-    let rest = trimmed
-        .strip_prefix("mqtt://")
-        .or_else(|| trimmed.strip_prefix("tcp://"))
-        .unwrap_or(trimmed);
+    let (use_tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("mqtts://") {
+        (true, DEFAULT_MQTTS_PORT, r)
+    } else if let Some(r) = trimmed.strip_prefix("ssl://") {
+        (true, DEFAULT_MQTTS_PORT, r)
+    } else if let Some(r) = trimmed.strip_prefix("mqtt://") {
+        (false, DEFAULT_MQTT_PORT, r)
+    } else if let Some(r) = trimmed.strip_prefix("tcp://") {
+        (false, DEFAULT_MQTT_PORT, r)
+    } else if trimmed.contains("://") {
+        return Err(format!("unsupported MQTT broker URL scheme in `{raw}`"));
+    } else {
+        (false, DEFAULT_MQTT_PORT, trimmed)
+    };
 
     let authority = rest.split('/').next().unwrap_or("").trim();
     if authority.is_empty() {
@@ -214,7 +243,7 @@ pub fn parse_mqtt_broker_url(raw: &str) -> Result<ParsedBrokerUrl, String> {
                 .parse::<u16>()
                 .map_err(|_| format!("invalid port `{p_str}` in `{raw}`"))?
         } else {
-            DEFAULT_MQTT_PORT
+            default_port
         };
         (h.to_string(), port)
     } else if let Some((h, p_str)) = host_port.rsplit_once(':') {
@@ -223,26 +252,109 @@ pub fn parse_mqtt_broker_url(raw: &str) -> Result<ParsedBrokerUrl, String> {
             .map_err(|_| format!("invalid port `{p_str}` in `{raw}`"))?;
         (h.to_string(), port)
     } else {
-        (host_port.to_string(), DEFAULT_MQTT_PORT)
+        (host_port.to_string(), default_port)
     };
 
     if host.is_empty() {
         return Err(format!("missing host in MQTT broker URL `{raw}`"));
     }
 
+    let scheme = if use_tls { "mqtts" } else { "mqtt" };
     let sanitized_url = if host.contains(':') {
-        format!("mqtt://[{host}]:{port}")
+        format!("{scheme}://[{host}]:{port}")
     } else {
-        format!("mqtt://{host}:{port}")
+        format!("{scheme}://{host}:{port}")
     };
 
     Ok(ParsedBrokerUrl {
         host,
         port,
+        use_tls,
         username,
         password,
         sanitized_url,
     })
+}
+
+#[derive(Debug)]
+struct InsecureSkipCertVerifier;
+
+impl ServerCertVerifier for InsecureSkipCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    #[allow(deprecated)]
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Build a `rustls` [`TlsConnector`] for `mqtts://` connections using Mozilla webpki roots
+/// plus an optional custom PEM CA bundle (or explicit `insecure_skip_verify` for isolated LANs).
+#[allow(deprecated)]
+pub fn build_mqtt_tls_connector(
+    ca_cert_path: Option<&str>,
+    insecure_skip_verify: bool,
+) -> Result<TlsConnector, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to initialize rustls protocol versions: {e}"))?;
+
+    let client_cfg = if insecure_skip_verify {
+        builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(InsecureSkipCertVerifier))
+            .with_no_client_auth()
+    } else {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if let Some(path) = ca_cert_path.map(str::trim).filter(|s| !s.is_empty()) {
+            let certs = CertificateDer::pem_file_iter(path)
+                .map_err(|e| format!("failed to open MQTT CA cert `{path}`: {e}"))?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| format!("invalid PEM certificate in `{path}`: {e}"))?;
+            if certs.is_empty() {
+                return Err(format!("no PEM certificates found in `{path}`"));
+            }
+            for cert in certs {
+                roots
+                    .add(cert)
+                    .map_err(|e| format!("failed to add CA cert from `{path}`: {e}"))?;
+            }
+        }
+        builder.with_root_certificates(roots).with_no_client_auth()
+    };
+
+    Ok(TlsConnector::from(Arc::new(client_cfg)))
 }
 
 fn sanitize_topic_segment(raw: &str, fallback: &str) -> String {
@@ -309,6 +421,32 @@ impl SpbValue {
             TagValue::F32(v) => (spb_datatype::FLOAT, Self::Float(*v)),
             TagValue::F64(v) => (spb_datatype::DOUBLE, Self::Double(*v)),
             TagValue::Str(s) => (spb_datatype::STRING, Self::String(s.as_ref().to_string())),
+        }
+    }
+
+    pub fn to_tag_value(&self) -> TagValue {
+        match self {
+            Self::Int32(v) => TagValue::I32(*v),
+            Self::Int64(v) => TagValue::I64(*v),
+            Self::UInt64(v) => TagValue::I64(*v as i64),
+            Self::Float(v) => TagValue::F32(*v),
+            Self::Double(v) => TagValue::F64(*v),
+            Self::Boolean(b) => TagValue::Bool(*b),
+            Self::String(s) => TagValue::Str(Arc::from(s.as_str())),
+            Self::Null => TagValue::Null,
+        }
+    }
+
+    pub fn to_json_value(&self) -> serde_json::Value {
+        match self {
+            Self::Int32(v) => serde_json::json!(v),
+            Self::Int64(v) => serde_json::json!(v),
+            Self::UInt64(v) => serde_json::json!(v),
+            Self::Float(v) => serde_json::json!(v),
+            Self::Double(v) => serde_json::json!(v),
+            Self::Boolean(b) => serde_json::json!(b),
+            Self::String(s) => serde_json::json!(s),
+            Self::Null => serde_json::Value::Null,
         }
     }
 }
@@ -1071,6 +1209,7 @@ pub fn spawn_mqtt_bridge(
                 publish_errors: 1,
                 births_sent: 0,
                 bd_seq: 0,
+                commands_applied: 0,
                 last_error: Some(err),
             });
             return tokio::spawn(async {});
@@ -1121,6 +1260,37 @@ pub fn spawn_mqtt_bridge(
     let min_backoff = config.reconnect_min_ms.max(200);
     let max_backoff = config.reconnect_max_ms.max(min_backoff);
 
+    let tls_connector = if parsed.use_tls {
+        match build_mqtt_tls_connector(
+            config.ca_cert_path.as_deref(),
+            config.insecure_skip_verify,
+        ) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                warn!(%err, "failed to configure MQTT TLS connector; bridge not started");
+                *state.mqtt_bridge_status.write() = Some(MqttBridgeStatus {
+                    connected: false,
+                    broker_url: parsed.sanitized_url.clone(),
+                    format: config.format.as_str().to_string(),
+                    client_id,
+                    topic_root,
+                    messages_published: 0,
+                    metrics_published: 0,
+                    publish_errors: 1,
+                    births_sent: 0,
+                    bd_seq: 0,
+                    commands_applied: 0,
+                    last_error: Some(err),
+                });
+                return tokio::spawn(async {});
+            }
+        }
+    } else {
+        None
+    };
+
+    let allow_write_back = config.allow_write_back;
+
     *state.mqtt_bridge_status.write() = Some(MqttBridgeStatus {
         connected: false,
         broker_url: parsed.sanitized_url.clone(),
@@ -1132,6 +1302,7 @@ pub fn spawn_mqtt_bridge(
         publish_errors: 0,
         births_sent: 0,
         bd_seq: 0,
+        commands_applied: 0,
         last_error: None,
     });
 
@@ -1147,7 +1318,7 @@ pub fn spawn_mqtt_bridge(
             };
 
             let connect_res = timeout(Duration::from_secs(10), TcpStream::connect(&addr)).await;
-            let mut stream = match connect_res {
+            let tcp_stream = match connect_res {
                 Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
                     s
@@ -1168,22 +1339,67 @@ pub fn spawn_mqtt_bridge(
                 }
             };
 
-            let session_res = run_mqtt_session(
-                &state,
-                &mut stream,
-                &client_id,
-                username.as_deref(),
-                password.as_deref(),
-                config.format,
-                &topic_prefix,
-                &group_id,
-                &edge_node_id,
-                qos,
-                retain,
-                keep_alive_secs,
-                &mut bd_seq,
-            )
-            .await;
+            let session_res = if let Some(connector) = &tls_connector {
+                let server_name = match ServerName::try_from(parsed.host.clone()) {
+                    Ok(sn) => sn,
+                    Err(err) => {
+                        update_mqtt_error(
+                            &state,
+                            format!("invalid TLS server name `{}`: {err}", parsed.host),
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms.saturating_mul(2)).min(max_backoff);
+                        continue;
+                    }
+                };
+                match timeout(
+                    Duration::from_secs(10),
+                    connector.connect(server_name, tcp_stream),
+                )
+                .await
+                {
+                    Ok(Ok(mut tls_stream)) => {
+                        run_mqtt_session(
+                            &state,
+                            &mut tls_stream,
+                            &client_id,
+                            username.as_deref(),
+                            password.as_deref(),
+                            config.format,
+                            &topic_prefix,
+                            &group_id,
+                            &edge_node_id,
+                            qos,
+                            retain,
+                            keep_alive_secs,
+                            allow_write_back,
+                            &mut bd_seq,
+                        )
+                        .await
+                    }
+                    Ok(Err(err)) => Err(format!("MQTT TLS handshake failed: {err}")),
+                    Err(_) => Err("MQTT TLS handshake timed out".to_string()),
+                }
+            } else {
+                let mut stream = tcp_stream;
+                run_mqtt_session(
+                    &state,
+                    &mut stream,
+                    &client_id,
+                    username.as_deref(),
+                    password.as_deref(),
+                    config.format,
+                    &topic_prefix,
+                    &group_id,
+                    &edge_node_id,
+                    qos,
+                    retain,
+                    keep_alive_secs,
+                    allow_write_back,
+                    &mut bd_seq,
+                )
+                .await
+            };
 
             match session_res {
                 Ok(()) => {
@@ -1226,6 +1442,7 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
     qos: u8,
     retain: bool,
     keep_alive_secs: u16,
+    allow_write_back: bool,
     bd_seq: &mut u64,
 ) -> Result<(), String> {
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
@@ -1366,7 +1583,7 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
         MqttPayloadFormat::SparkplugB => {
-            // Subscribe to NCMD so primary SCADA hosts can request Node Control/Rebirth
+            // Subscribe to NCMD so primary SCADA hosts can request Node Control/Rebirth (and opt-in write-back)
             let ncmd_topic = format!("{SPARKPLUG_NAMESPACE}/{group_id}/NCMD/{edge_node_id}");
             let sub_id = alloc_pkt_id();
             let sub_pkt = encode_mqtt_subscribe(sub_id, &ncmd_topic, 0);
@@ -1374,6 +1591,16 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
                 .write_all(&sub_pkt)
                 .await
                 .map_err(|e| format!("failed to send NCMD SUBSCRIBE: {e}"))?;
+
+            if allow_write_back {
+                let dcmd_topic = format!("{SPARKPLUG_NAMESPACE}/{group_id}/DCMD/{edge_node_id}/#");
+                let dsub_id = alloc_pkt_id();
+                let dsub_pkt = encode_mqtt_subscribe(dsub_id, &dcmd_topic, 0);
+                stream
+                    .write_all(&dsub_pkt)
+                    .await
+                    .map_err(|e| format!("failed to send DCMD SUBSCRIBE: {e}"))?;
+            }
 
             // Publish NBIRTH (seq = 0)
             let nbirth_topic = format!("{SPARKPLUG_NAMESPACE}/{group_id}/NBIRTH/{edge_node_id}");
@@ -1504,28 +1731,41 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
                             }
                         }
                         if format == MqttPayloadFormat::SparkplugB
-                            && topic.contains("/NCMD/")
-                            && ncmd_requests_rebirth(&payload)
+                            && (topic.contains("/NCMD/") || topic.contains("/DCMD/"))
                         {
-                            let rebirth_ts = Utc::now().timestamp_millis().max(0) as u64;
-                            let rebirth_bd_seq = *bd_seq;
-                            *bd_seq = bd_seq.wrapping_add(1) & 0xFF;
-                            let nbirth_topic = format!("{SPARKPLUG_NAMESPACE}/{group_id}/NBIRTH/{edge_node_id}");
-                            let (nbirth_bytes, metric_count) = build_spb_nbirth_payload(state, rebirth_bd_seq, rebirth_ts);
-                            let pkt_id = (qos > 0).then(&mut alloc_pkt_id);
-                            let pub_pkt = encode_mqtt_publish(&nbirth_topic, &nbirth_bytes, qos, false, pkt_id);
-                            writer
-                                .write_all(&pub_pkt)
-                                .await
-                                .map_err(|e| format!("failed to publish NCMD Rebirth NBIRTH: {e}"))?;
-                            spb_seq = 1;
-                            if let Some(st) = state.mqtt_bridge_status.write().as_mut() {
-                                st.births_sent = st.births_sent.saturating_add(1);
-                                st.bd_seq = rebirth_bd_seq;
-                                st.messages_published = st.messages_published.saturating_add(1);
-                                st.metrics_published = st.metrics_published.saturating_add(metric_count as u64);
+                            if topic.contains("/NCMD/") && ncmd_requests_rebirth(&payload) {
+                                let rebirth_ts = Utc::now().timestamp_millis().max(0) as u64;
+                                let rebirth_bd_seq = *bd_seq;
+                                *bd_seq = bd_seq.wrapping_add(1) & 0xFF;
+                                let nbirth_topic = format!("{SPARKPLUG_NAMESPACE}/{group_id}/NBIRTH/{edge_node_id}");
+                                let (nbirth_bytes, metric_count) =
+                                    build_spb_nbirth_payload(state, rebirth_bd_seq, rebirth_ts);
+                                let pkt_id = (qos > 0).then(&mut alloc_pkt_id);
+                                let pub_pkt =
+                                    encode_mqtt_publish(&nbirth_topic, &nbirth_bytes, qos, false, pkt_id);
+                                writer
+                                    .write_all(&pub_pkt)
+                                    .await
+                                    .map_err(|e| format!("failed to publish NCMD Rebirth NBIRTH: {e}"))?;
+                                spb_seq = 1;
+                                if let Some(st) = state.mqtt_bridge_status.write().as_mut() {
+                                    st.births_sent = st.births_sent.saturating_add(1);
+                                    st.bd_seq = rebirth_bd_seq;
+                                    st.messages_published = st.messages_published.saturating_add(1);
+                                    st.metrics_published =
+                                        st.metrics_published.saturating_add(metric_count as u64);
+                                }
+                                info!(bd_seq = rebirth_bd_seq, "processed Sparkplug B NCMD Rebirth");
                             }
-                            info!(bd_seq = rebirth_bd_seq, "processed Sparkplug B NCMD Rebirth");
+                            if allow_write_back {
+                                let applied = apply_spb_write_commands(state, &payload).await;
+                                if applied > 0 {
+                                    if let Some(st) = state.mqtt_bridge_status.write().as_mut() {
+                                        st.commands_applied =
+                                            st.commands_applied.saturating_add(applied);
+                                    }
+                                }
+                            }
                         }
                     }
                     MqttIncoming::PubAck { packet_id } => {
@@ -1541,6 +1781,79 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Apply incoming Sparkplug B `NCMD` / `DCMD` tag write metrics (opt-in `allow_write_back = true`).
+/// Honors `state.read_only` strictly so physical PLC writes are never permitted in read-only mode.
+pub async fn apply_spb_write_commands(state: &CollectorState, payload: &[u8]) -> u64 {
+    if state.read_only {
+        warn!("ignored Sparkplug B NCMD/DCMD write-back because SureMimi is running in --read-only mode");
+        return 0;
+    }
+    let Ok(decoded) = decode_spb_payload(payload) else {
+        warn!("ignoring malformed Sparkplug B command payload");
+        return 0;
+    };
+
+    let mut applied = 0u64;
+    let now_ns = Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000);
+
+    for metric in decoded.metrics {
+        let name_opt = metric.name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if matches!(name_opt, Some("Node Control/Rebirth") | Some("bdSeq")) {
+            continue;
+        }
+        let resolved: Option<(TagId, String)> = if let Some(name) = name_opt {
+            state.tag_engine.lookup(name).map(|id| (id, name.to_string()))
+        } else if let Some(alias) = metric.alias {
+            let id = TagId::new(alias as u32);
+            state.tag_engine.resolve(id).map(|p| (id, p))
+        } else {
+            None
+        };
+
+        let Some((tag_id, path)) = resolved else {
+            debug!(name = ?metric.name, alias = ?metric.alias, "Sparkplug B command references unknown tag");
+            continue;
+        };
+
+        if let Some(res) = state
+            .southbound_writes
+            .write_tag(
+                tag_id,
+                &path,
+                metric.value.to_json_value(),
+                DEFAULT_SOUTHBOUND_WRITE_TIMEOUT,
+            )
+            .await
+        {
+            match res {
+                Ok(_) => {
+                    let val = metric.value.to_tag_value();
+                    let _ = state
+                        .tag_engine
+                        .write_value(tag_id, &val, now_ns, Quality::GOOD);
+                    applied += 1;
+                }
+                Err(err) => {
+                    warn!(path = %path, %err, "Sparkplug B southbound PLC write rejected");
+                }
+            }
+        } else {
+            let val = metric.value.to_tag_value();
+            if state
+                .tag_engine
+                .write_value(tag_id, &val, now_ns, Quality::GOOD)
+                .is_ok()
+            {
+                applied += 1;
+            }
+        }
+    }
+
+    applied
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1550,6 +1863,7 @@ mod tests {
         let p = parse_mqtt_broker_url("mqtt://alice:secret@10.10.10.50:1884").unwrap();
         assert_eq!(p.host, "10.10.10.50");
         assert_eq!(p.port, 1884);
+        assert!(!p.use_tls);
         assert_eq!(p.username.as_deref(), Some("alice"));
         assert_eq!(p.password.as_deref(), Some("secret"));
         assert_eq!(p.sanitized_url, "mqtt://10.10.10.50:1884");
@@ -1557,9 +1871,61 @@ mod tests {
         let p2 = parse_mqtt_broker_url("127.0.0.1").unwrap();
         assert_eq!(p2.host, "127.0.0.1");
         assert_eq!(p2.port, 1883);
+        assert!(!p2.use_tls);
         assert!(p2.username.is_none());
 
-        assert!(parse_mqtt_broker_url("mqtts://broker.example.com:8883").is_err());
+        let p3 = parse_mqtt_broker_url("mqtts://ops:pw@broker.factory.local").unwrap();
+        assert_eq!(p3.host, "broker.factory.local");
+        assert_eq!(p3.port, DEFAULT_MQTTS_PORT);
+        assert!(p3.use_tls);
+        assert_eq!(p3.username.as_deref(), Some("ops"));
+        assert_eq!(p3.password.as_deref(), Some("pw"));
+        assert_eq!(p3.sanitized_url, "mqtts://broker.factory.local:8883");
+
+        let p4 = parse_mqtt_broker_url("ssl://10.0.0.5:8884").unwrap();
+        assert!(p4.use_tls);
+        assert_eq!(p4.port, 8884);
+        assert_eq!(p4.sanitized_url, "mqtts://10.0.0.5:8884");
+
+        assert!(build_mqtt_tls_connector(None, false).is_ok());
+        assert!(build_mqtt_tls_connector(None, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn sparkplug_b_ncmd_write_back_updates_tag_and_respects_read_only() {
+        let te = Arc::new(suremimi_tag_engine::TagEngine::new());
+        let id = te
+            .register_tag(&suremimi_tag_engine::TagRegistration {
+                path: "Plant/Line1/SetTemp".to_string(),
+                data_type: DataType::F64,
+                deadband_mode: suremimi_core_types::DeadbandMode::None,
+                deadband_value: 0.0,
+                scan_class_id: 0,
+                history_enabled: false,
+                is_expression: false,
+            })
+            .unwrap();
+
+        let cmd_payload = encode_spb_payload(&SpbPayload {
+            timestamp_ms: 1_766_160_002_000,
+            seq: None,
+            metrics: vec![SpbMetric {
+                name: Some("Plant/Line1/SetTemp".to_string()),
+                alias: None,
+                timestamp_ms: None,
+                datatype: spb_datatype::DOUBLE,
+                value: SpbValue::Double(175.5),
+            }],
+        });
+
+        let ro_state = CollectorState::new(Arc::clone(&te)).with_read_only(true);
+        assert_eq!(apply_spb_write_commands(&ro_state, &cmd_payload).await, 0);
+        assert_eq!(te.read(id).unwrap().value, TagValue::F64(0.0));
+        assert_eq!(te.read(id).unwrap().quality, Quality::UNCERTAIN_INITIAL);
+
+        let rw_state = CollectorState::new(Arc::clone(&te));
+        assert_eq!(apply_spb_write_commands(&rw_state, &cmd_payload).await, 1);
+        assert_eq!(te.read(id).unwrap().value, TagValue::F64(175.5));
     }
 
     #[test]

@@ -15,7 +15,7 @@ pub use address::{
     decode_registers, encode_bit, encode_registers, parse_modbus_address, ModbusAddress,
     ModbusDataType, RegisterArea,
 };
-pub use config::{ModbusRegisterEntry, ModbusTcpConfig};
+pub use config::{ModbusRegisterEntry, ModbusTcpConfig, ModbusTransportMode};
 pub use driver::ModbusTcpDriver;
 pub use planner::{coalesce_read_plans, CoalesceOptions, CoalescedReadPlan, PlannedItem};
-pub use protocol::{ModbusFunctionCode, ModbusTcpClient};
+pub use protocol::{crc16_modbus, encode_rtu_frame, ModbusFunctionCode, ModbusTcpClient};

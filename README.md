@@ -8,7 +8,7 @@
 
 **High-performance, pure-Rust, YAML-configured Industrial Edge Data Acquisition Gateway, Million-Tag UNS Engine, Edge Historian (SDT + WAL), MQTT / Sparkplug B Publisher, Prometheus Exporter, and Zero-Dependency Python 3.12 Scripting Runtime.**
 
-**SureMimi（烁耳）** 是一款完全独立可运行、单二进制交付的**开源工业边缘数采与计算网关**：面向工业现场打造，集 **GitOps 声明式 YAML/UDT 点位树**、**百万点内存 Tag 引擎**、**纯 Rust 多协议驱动（OPC UA / 西门子 S7CommPlus / Modbus TCP）**、**边缘历史压缩与断网续传（TDengine / QuestDB / InfluxDB）**、**MQTT & Sparkplug B / Prometheus 北向出口**，以及**零外部依赖 Python 3.12 二开脚本引擎**于一体。
+**SureMimi（烁耳）** 是一款完全独立可运行、单二进制交付的**开源工业边缘数采与计算网关**：面向工业现场打造，集 **GitOps 声明式 YAML/UDT 点位树（含运行时热重载）**、**百万点内存 Tag 引擎**、**纯 Rust 多协议驱动（OPC UA / 西门子 S7CommPlus / Modbus TCP & RTU）**、**边缘历史压缩、磁盘配额 WAL 与四大时序库读写降采样（TDengine / QuestDB / InfluxDB / ClickHouse）**、**MQTT/MQTTS & Sparkplug B / 原生 HTTPS·WSS / Prometheus 北向出口**，以及**零外部依赖 Python 3.12 二开脚本引擎**于一体。
 
 > **AI-First Onboarding / AI 协同接入**：将 [`docs/ai-yaml-config-guide.md`](docs/ai-yaml-config-guide.md)（或 [`llms.txt`](llms.txt)）直接喂给你的 AI 助手（Claude / Gemini / GPT / Cursor / Codex），附上 PLC 点位表即可一键生成通过 `suremimi config validate` 校验的声明式 YAML 工程与 Python 边缘计算脚本。
 
@@ -19,23 +19,23 @@
 ```text
   Southbound OT Protocols (Pure Rust, R/W + Hot Reload)
   ┌────────────────┬───────────────────────┬─────────────────┬────────────────┐
-  │    OPC UA      │  Siemens S7CommPlus   │   Modbus TCP    │  1M Simulator  │
+  │    OPC UA      │  Siemens S7CommPlus   │ Modbus TCP/RTU  │  1M Simulator  │
   │  (async-opcua) │  (s7commplus-rs v0.2) │ (Coalesced R/W) │  (bench-1m)    │
   └───────┬────────┴───────────┬───────────┴────────┬────────┴────────┬───────┘
           └────────────────────┴──────────┬─────────┴─────────────────┘
                                           ▼
   ┌───────────────────────────────────────────────────────────────────────────┐
   │  SureMimi Core (Single Rust Binary · 64-Shard SoA TagEngine · 24B/Slot)   │
-  │  • Declarative YAML <-> SQLite Config (UDT templates + Rhai expressions)  │
+  │  • Declarative YAML <-> SQLite Config (Multi-Profile + Live Hot-Reload)   │
   │  • Script Memory Tags + 6-Stage Derived Pipeline (JSON/Bit/Map/Round/DAG) │
   │  • Managed Python 3.11+ Sidecar Worker (zero pip deps, sandbox dry-run)   │
-  │  • Edge Historian: Swinging Door Trending (SDT) + Segmented CRC32 WAL     │
+  │  • Edge Historian: SDT + Quota-Guarded CRC32 WAL + LTTB/Bucket Reader     │
   └───────┬────────────────────┬───────────────────┬──────────────────┬───────┘
           ▼                    ▼                   ▼                  ▼
-   Binary WS / REST     MQTT 3.1.1 &         Time-Series DBs     Prometheus
-   /ws/v1/tags          Sparkplug B v1.0     • TDengine (DDL)    /metrics
-   (8B SA + 23B/Δ)      • UNS JSON           • QuestDB (ILP)     (0.0.4 text)
-   + Bearer Token Auth  • NBIRTH/NDATA/NCMD  • InfluxDB v2/v3
+   Binary WS / REST     MQTT(S) 3.1.1 &      Time-Series DBs     Prometheus
+   (Native HTTPS/WSS)   Sparkplug B v1.0     • TDengine (DDL+R)  /metrics
+   (8B SA + 23B/Δ)      • TLS (rustls)       • QuestDB (ILP+R)   (0.0.4 text)
+   + Dual-Homed GAN     • NCMD/DCMD Write    • InfluxDB & ClickHouse
 ```
 
 ---
@@ -43,22 +43,22 @@
 ## Key Capabilities / 核心能力
 
 - **Million-Tag 64-Shard SoA `TagEngine`**：每点位 24 字节紧凑热槽，支持 UNS 树状路径、UDT 模板批量实例化、绝对/百分比死区 RBE 过滤、内嵌 Rhai 微秒级表达式，以及运行时动态注册内存点与派生点。
-- **GitOps Declarative YAML ↔ SQLite Config + Multi-Profile Overlays**：通过 `project.yaml`、`runtime.yaml`、`profiles/<name>.yaml`、`devices.yaml`、`udts.yaml`、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）一站声明运行参数、设备点位表与环境差异；支持 `${ENV:-default}` 安全占位符与 `--profile prod,line-b` 顺序叠加覆写，内置 `suremimi config validate [--profile ...] [--print-effective] | import | export` 双向工具链。
+- **GitOps Declarative YAML ↔ SQLite Config + Multi-Profile Overlays + Live Hot-Reload**：通过 `project.yaml`、`runtime.yaml`、`profiles/<name>.yaml`、`devices.yaml`、`udts.yaml`、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）一站声明运行参数、设备点位表与环境差异；支持 `${ENV:-default}` 安全占位符与 `--profile prod,line-b` 顺序叠加覆写，支持 **`POST /api/v1/config/reload` 与 Unix `SIGHUP` 原子校验并免重启热重载**。
 - **Pure-Rust Multi-Protocol Southbound Drivers（支持物理写回与 API 热重载）**：
   - **OPC UA (`opcua`)**：泛用第一主力驱动（基于 `async-opcua`），支持 RBE 订阅、安全策略与双向读写。
   - **Siemens S7CommPlus (`s7plus`)**：基于辉烁独立开源的纯 Rust 协议栈 [`s7commplus-rs`](https://github.com/huishuo-infotech/s7commplus-rs) v0.2.0（零 OpenSSL/C 依赖），支持 S7-1200 / S7-1500 / PLCSIM 的 **TLS 1.3/1.2 (`rustls`)**、**Non-TLS V3 CSI SessionKey**、**Plain V1**、**Auto 自动回退**、密码/UMAC 认证、在线全局符号寻址与经典 DB 字节访问。
-  - **Modbus TCP (`modbus`)**：连续寄存器自动合并读计划、大端/字序反转浮点编解码与线圈/寄存器写通。
+  - **Modbus TCP / RTU-over-TCP / RTU Serial (`modbus`)**：连续寄存器自动合并读计划、大端/字序反转浮点编解码、线圈/寄存器写通，以及零 C 依赖纯 Rust CRC-16 RTU 帧（`modbus+rtu-tcp://` 串口服务器 & Unix `modbus+rtu:///dev/tty...`）。
 - **6-Stage Secondary Tag / Derived Pipeline（监控点二次配置）**：
   - 无需重启驱动即可热挂载派生规则：`json_path`（JSON 字段/数组提取）→ `bit_index`（PLC 状态字按位拆包）→ `value_map`（状态码转工程文本）→ Rhai 表达式 / 线性 `scale * x + offset` → `clamp` 限幅 → `round_decimals` 小数保留 → `deadband` 死区过滤。
   - 支持 `/api/v1/derived-tags/preview` 零副作用试算、省略 `target_path` 的原位元数据覆盖，以及强制 **DAG 环路检测**。
 - **Zero-Dependency Python 3.12 Scripting Engine（零外部依赖 Python 二开）**：
   - 既可通过 `POST /api/v1/scripts` 托管运行（内置跨平台 Sidecar Worker、沙箱 `dry-run`、触发深度与源头防环、独立故障隔离与日志追踪），也可作为独立外部脚本运行（仅依赖 Python 3.11+ 标准库，离线工控机开箱即用）。
-- **Edge Historian（SDT 压缩 + CRC32 Disk WAL + 多超级表/多库路由 + 三大主流时序库）**：
-  - 断网本地分段 CRC32 WAL 持久化零丢数，网络恢复自动续传；开箱适配 **TDengine v3（支持复数超级表：窄表类型特化 `numeric`/`bool`/`string` + 同 UDT 多列宽表对齐聚合 + 按超级表独立分库与自定义 `TAGS`）**、**QuestDB（HTTP/TCP ILP + 多表路由）**、**InfluxDB v2 & v3（多 measurement 路由）** 与 **Memory** 缓存。
+- **Edge Historian（SDT 压缩 + 磁盘配额 CRC32 WAL + 四大时序库读写与 LTTB/时间桶降采样）**：
+  - 断网本地分段 CRC32 WAL 持久化零丢数，支持 `wal_max_total_bytes`（默认 1 GiB）总磁盘配额 FIFO 最老段环形淘汰（永不撑爆工控机磁盘）；开箱适配 **TDengine v3（多超级表窄表+UDT 宽表+分库路由）**、**QuestDB（HTTP/TCP ILP）**、**InfluxDB v2 & v3** 与 **ClickHouse（自动 MergeTree DDL + `JSONEachRow`）**，且 `/api/v1/historian/query` 全面打通外部时序库直查（离线自动降级内存缓存）与服务端 **LTTB / `bucket_avg` / `bucket_min_max`** 降采样。
 - **Standard Northbound Interfaces & OT Security Guardrails**：
-  - **MQTT 3.1.1 & Eclipse Sparkplug B v1.0**：纯 Rust 零外部依赖实现，支持 UNS JSON 模式与标准 Sparkplug B Protobuf（`NBIRTH` / `NDATA` / LWT `NDEATH` / `NCMD Node Control/Rebirth`）。
-  - **Prometheus `/metrics`**（含 `/metric` 别名，Text Exposition Format `0.0.4`）实时暴露标签吞吐、内存占用、驱动连通性、Historian WAL 堆积、Python Worker 与 MQTT 状态。
-  - **OT 安全护栏**：默认仅绑定 `127.0.0.1`；绑定局域网/全网卡时强制要求 `--api-token`（`SUREMIMI_API_TOKEN`）保护 REST & WS（除非显式 `--allow-anonymous-lan`）；支持 `--read-only` 在 API 边界彻底锁定物理写 PLC。
+  - **MQTT(S) 3.1.1 & Eclipse Sparkplug B v1.0**：纯 Rust 实现，支持 **`mqtts://` TLS（`rustls` + 自定义 CA）**、UNS JSON 模式与标准 Sparkplug B Protobuf（`NBIRTH` / `NDATA` / LWT `NDEATH` / `NCMD Rebirth` + 可选 `NCMD`/`DCMD` 写回控制）。
+  - **Prometheus `/metrics`**（含 `/metric` 别名，Text Exposition Format `0.0.4`）实时暴露标签吞吐、内存占用、驱动连通性、Historian WAL 字节/配额/淘汰计数、Python Worker 与 MQTT 状态。
+  - **OT 安全护栏与原生 TLS**：支持原生 **HTTPS / WSS TLS 终结**（`--tls-cert` / `--tls-key`）；默认仅绑定 `127.0.0.1`，绑定局域网时强制 `--api-token`；支持 `--read-only` 锁定物理写 PLC。
 
 ---
 
@@ -119,6 +119,7 @@ docker compose up --build
 SUREMIMI_HISTORIAN_SINK=questdb docker compose --profile questdb --profile prometheus up --build
 SUREMIMI_HISTORIAN_SINK=influxdb docker compose --profile influxdb up --build
 SUREMIMI_HISTORIAN_SINK=tdengine docker compose --profile tdengine up --build
+SUREMIMI_HISTORIAN_SINK=clickhouse docker compose --profile clickhouse up --build
 SUREMIMI_MQTT_URL=mqtt://mosquitto:1883 SUREMIMI_MQTT_FORMAT=sparkplug_b docker compose --profile mqtt up --build
 ```
 
@@ -220,7 +221,7 @@ sure-mimi/
 ## Optional Ecosystem Integrations / 可选生态集成
 
 SureMimi runs **100% standalone** with zero dependency on any proprietary software. For teams adopting the broader **Huishuo Tech (辉烁科技)** industrial software suite, SureMimi also includes optional, opt-in flags for:
-- **Edge-Initiated Reverse Tunnel (`--augen-url`, `--gan-token`)**: Connects NAT/firewall-isolated edge nodes outbound to **SureAugen (烁眼)** WebSCADA / HMI gateways over a full-duplex WebSocket tunnel.
+- **Edge-Initiated Reverse Tunnel (`--augen-url`, `--gan-token`)**: Connects NAT/firewall-isolated edge nodes outbound to one or multiple **SureAugen (烁眼)** WebSCADA / HMI gateways (Active-Active Dual-Homed HA) over a full-duplex WebSocket tunnel with scalable incremental/chunked catalog sync.
 - **Control-Plane Heartbeat (`--core-url`)**: Reports node telemetry heartbeats to **SureCore (烁核)** MOM control planes.
 
 Both features remain completely inactive unless explicitly configured.
