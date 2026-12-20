@@ -4,14 +4,18 @@
 
 use crate::error::{HistorianError, Result};
 use crate::point::HistoryPoint;
+use crate::router::{HistoryRouter, ResolvedRoute};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use suremimi_core_types::TagValue;
+use suremimi_core_types::{
+    DataType, HistoryRouteRule, NarrowValueSchema, SuperTableMode, TagValue,
+    TdengineSuperTableSpec, WideColumnSpec,
+};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 
@@ -40,17 +44,24 @@ pub trait HistorySink: Send + Sync {
 pub struct TdengineConfig {
     /// Base REST endpoint URL, e.g. `http://127.0.0.1:6041`.
     pub endpoint_url: String,
-    /// Target TDengine database name.
+    /// Target TDengine default database name.
     pub database: String,
-    /// Super-table name used for auto-created per-tag sub-tables.
+    /// Default fallback super-table name used for auto-created per-tag sub-tables.
     pub super_table: String,
     pub username: String,
     pub password: String,
     pub timeout_ms: u64,
     /// When `true` (default), automatically issues `CREATE DATABASE IF NOT EXISTS` and
-    /// `CREATE STABLE IF NOT EXISTS` once before the first `INSERT INTO`.
+    /// `CREATE STABLE IF NOT EXISTS` once per `(database, super_table)` before the first `INSERT INTO`.
     #[serde(default = "default_true")]
     pub auto_create_schema: bool,
+    /// Optional multiple super-table declarations (narrow specialized and/or UDT wide tables,
+    /// each with optional per-super-table `database` override and `extra_tags`).
+    #[serde(default)]
+    pub super_tables: Vec<TdengineSuperTableSpec>,
+    /// Optional routing rules mapping tags/UDTs/globs/types to super-table names.
+    #[serde(default)]
+    pub routing: Vec<HistoryRouteRule>,
 }
 
 fn default_true() -> bool {
@@ -67,15 +78,29 @@ impl Default for TdengineConfig {
             password: "taosdata".to_string(),
             timeout_ms: 5_000,
             auto_create_schema: true,
+            super_tables: Vec::new(),
+            routing: Vec::new(),
         }
     }
 }
 
-/// TDengine v3 REST SQL API (`/rest/sql/{db}`) batch sink with super-table / auto sub-table SQL.
+type WideEntityCache = HashMap<(String, String, String), HashMap<String, TagValue>>;
+type NarrowGroupRow<'a> = (u32, String, BTreeMap<String, String>, Vec<&'a HistoryPoint>);
+
+/// TDengine v3 REST SQL API (`/rest/sql/{db}`) batch sink supporting:
+/// - Multiple named super-tables (both `narrow` type-specialized tables & `wide` UDT multi-column tables)
+/// - Per-super-table database isolation (different `KEEP`/`DURATION` retention policies)
+/// - Custom TDengine `TAGS` metadata columns (`workshop`, `device`, `unit`, etc.)
+/// - Lazy idempotent DDL creation (`CREATE DATABASE` + `CREATE STABLE`) per touched `(db, stable)`
 pub struct TdengineSink {
     config: TdengineConfig,
     client: reqwest::Client,
-    schema_initialized: AtomicBool,
+    router: Arc<HistoryRouter>,
+    stable_specs: HashMap<String, TdengineSuperTableSpec>,
+    initialized_dbs: Mutex<HashSet<String>>,
+    initialized_stables: Mutex<HashSet<(String, String)>>,
+    /// Per `(db, stable, entity_path)` last-known column values for `wide` mode `carry_forward`.
+    wide_cache: Mutex<WideEntityCache>,
 }
 
 impl TdengineSink {
@@ -84,70 +109,354 @@ impl TdengineSink {
             .timeout(Duration::from_millis(config.timeout_ms.max(100)))
             .build()
             .map_err(|e| HistorianError::InvalidConfig(format!("reqwest client error: {e}")))?;
-        let schema_initialized = AtomicBool::new(!config.auto_create_schema);
+        let mut stable_specs = HashMap::with_capacity(config.super_tables.len());
+        for spec in &config.super_tables {
+            stable_specs.insert(spec.name.clone(), spec.clone());
+        }
+        let router = Arc::new(HistoryRouter::from_expanded_tags(
+            config.super_table.clone(),
+            config.routing.clone(),
+            &[],
+            HashMap::new(),
+            BTreeMap::new(),
+        ));
         Ok(Self {
             config,
             client,
-            schema_initialized,
+            router,
+            stable_specs,
+            initialized_dbs: Mutex::new(HashSet::new()),
+            initialized_stables: Mutex::new(HashSet::new()),
+            wide_cache: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Build a TDengine v3 multi-table `INSERT INTO` statement with automatic sub-table creation
-    /// via `USING {super_table} TAGS (tag_id, tag_path)`.
-    pub fn build_insert_sql(&self, points: &[HistoryPoint]) -> String {
-        if points.is_empty() {
-            return String::new();
-        }
+    /// Attach a compiled [`HistoryRouter`] built from project UDTs, tags, and routing rules.
+    pub fn with_router(mut self, router: Arc<HistoryRouter>) -> Self {
+        self.router = router;
+        self
+    }
 
-        // Group rows by sub-table so each sub-table emits one compact VALUES list.
-        let mut grouped: BTreeMap<String, (u32, String, Vec<&HistoryPoint>)> = BTreeMap::new();
-        for pt in points {
-            let subtable = sanitize_tdengine_ident(&format!("t_{}_{}", pt.tag_id.raw(), pt.tag_path));
-            grouped
-                .entry(subtable)
-                .or_insert_with(|| (pt.tag_id.raw(), pt.tag_path.clone(), Vec::new()))
-                .2
-                .push(pt);
+    fn resolve_spec(&self, target_name: &str) -> TdengineSuperTableSpec {
+        if let Some(spec) = self.stable_specs.get(target_name) {
+            return spec.clone();
         }
+        TdengineSuperTableSpec {
+            name: target_name.to_string(),
+            database: None,
+            mode: SuperTableMode::Narrow,
+            value_schema: NarrowValueSchema::Universal,
+            udt_name: None,
+            columns: Vec::new(),
+            align_window_ms: None,
+            carry_forward: None,
+            extra_tags: Vec::new(),
+        }
+    }
 
-        let mut sql = String::from("INSERT INTO");
-        for (subtable, (tag_id, tag_path, rows)) in grouped {
-            let escaped_path = escape_sql_string(&tag_path);
-            sql.push_str(&format!(
-                " `{subtable}` USING `{}` TAGS ({tag_id}, '{escaped_path}') VALUES",
-                sanitize_tdengine_ident(&self.config.super_table)
-            ));
-            for pt in rows {
-                let ts_ms = pt.timestamp_ns / 1_000_000;
-                let (num_val, str_val) = match &pt.value {
-                    TagValue::Null => ("NULL".to_string(), "NULL".to_string()),
-                    TagValue::Bool(b) => (if *b { "1" } else { "0" }.to_string(), "NULL".to_string()),
-                    TagValue::I32(v) => (v.to_string(), "NULL".to_string()),
-                    TagValue::I64(v) => (v.to_string(), "NULL".to_string()),
-                    TagValue::F32(v) if v.is_finite() => (format!("{v}"), "NULL".to_string()),
-                    TagValue::F64(v) if v.is_finite() => (format!("{v}"), "NULL".to_string()),
-                    TagValue::F32(_) | TagValue::F64(_) => ("NULL".to_string(), "NULL".to_string()),
-                    TagValue::Str(s) => ("NULL".to_string(), format!("'{}'", escape_sql_string(s))),
+    fn effective_db_for(&self, spec: &TdengineSuperTableSpec) -> String {
+        spec.database
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.config.database)
+            .to_string()
+    }
+
+    /// Build the `CREATE STABLE IF NOT EXISTS` DDL statement for a super-table specification.
+    pub fn build_stable_ddl(&self, spec: &TdengineSuperTableSpec) -> String {
+        let stable = sanitize_tdengine_ident(&spec.name);
+        match spec.mode {
+            SuperTableMode::Narrow => {
+                let data_cols = match spec.value_schema {
+                    NarrowValueSchema::Universal => {
+                        "ts TIMESTAMP, val DOUBLE, str_val NCHAR(1024), quality INT UNSIGNED"
+                    }
+                    NarrowValueSchema::Numeric => "ts TIMESTAMP, val DOUBLE, quality INT UNSIGNED",
+                    NarrowValueSchema::Bool => "ts TIMESTAMP, val BOOL, quality INT UNSIGNED",
+                    NarrowValueSchema::String => {
+                        "ts TIMESTAMP, str_val NCHAR(1024), quality INT UNSIGNED"
+                    }
                 };
-                sql.push_str(&format!(
-                    " ({ts_ms}, {num_val}, {str_val}, {})",
-                    pt.quality.code()
-                ));
+                let mut tag_cols =
+                    vec!["tag_id INT UNSIGNED".to_string(), "tag_path NCHAR(256)".to_string()];
+                for extra in &spec.extra_tags {
+                    let col = sanitize_tdengine_ident(extra);
+                    if col != "tag_id" && col != "tag_path" {
+                        tag_cols.push(format!("`{col}` NCHAR(128)"));
+                    }
+                }
+                format!(
+                    "CREATE STABLE IF NOT EXISTS `{stable}` ({data_cols}) TAGS ({})",
+                    tag_cols.join(", ")
+                )
+            }
+            SuperTableMode::Wide => {
+                let mut data_cols = vec!["ts TIMESTAMP".to_string()];
+                if spec.columns.is_empty() {
+                    data_cols.push("val DOUBLE".to_string());
+                } else {
+                    for col in &spec.columns {
+                        let col_ident = sanitize_tdengine_ident(&col.name);
+                        data_cols.push(format!(
+                            "`{col_ident}` {}",
+                            tdengine_sql_type(col.data_type)
+                        ));
+                    }
+                }
+                let mut tag_cols = vec!["entity_path NCHAR(256)".to_string()];
+                for extra in &spec.extra_tags {
+                    let col = sanitize_tdengine_ident(extra);
+                    if col != "entity_path" {
+                        tag_cols.push(format!("`{col}` NCHAR(128)"));
+                    }
+                }
+                format!(
+                    "CREATE STABLE IF NOT EXISTS `{stable}` ({}) TAGS ({})",
+                    data_cols.join(", "),
+                    tag_cols.join(", ")
+                )
             }
         }
-        sql
+    }
+
+    /// Build grouped TDengine v3 `INSERT INTO` statements partitioned by target database.
+    ///
+    /// Returns a list of `(database_name, touched_super_table_specs, sql_statement)` tuples.
+    pub fn build_insert_batches(
+        &self,
+        points: &[HistoryPoint],
+    ) -> Vec<(String, Vec<TdengineSuperTableSpec>, String)> {
+        if points.is_empty() {
+            return Vec::new();
+        }
+
+        struct DbBucket<'a> {
+            specs: BTreeMap<String, TdengineSuperTableSpec>,
+            narrow_groups: BTreeMap<(String, String), NarrowGroupRow<'a>>,
+            wide_points: BTreeMap<String, Vec<(&'a HistoryPoint, ResolvedRoute)>>,
+        }
+
+        let mut by_db: BTreeMap<String, DbBucket<'_>> = BTreeMap::new();
+
+        for pt in points {
+            let route = self.router.resolve_point(pt);
+            let spec = self.resolve_spec(&route.target);
+            let db = self.effective_db_for(&spec);
+            let db_bucket = by_db.entry(db).or_insert_with(|| DbBucket {
+                specs: BTreeMap::new(),
+                narrow_groups: BTreeMap::new(),
+                wide_points: BTreeMap::new(),
+            });
+            db_bucket
+                .specs
+                .entry(spec.name.clone())
+                .or_insert_with(|| spec.clone());
+
+            match spec.mode {
+                SuperTableMode::Narrow => {
+                    let subtable =
+                        sanitize_tdengine_ident(&format!("t_{}_{}", pt.tag_id.raw(), pt.tag_path));
+                    let key = (spec.name.clone(), subtable);
+                    let entry = db_bucket.narrow_groups.entry(key).or_insert_with(|| {
+                        (
+                            pt.tag_id.raw(),
+                            pt.tag_path.clone(),
+                            route.tags.clone(),
+                            Vec::new(),
+                        )
+                    });
+                    entry.3.push(pt);
+                }
+                SuperTableMode::Wide => {
+                    db_bucket
+                        .wide_points
+                        .entry(spec.name.clone())
+                        .or_default()
+                        .push((pt, route));
+                }
+            }
+        }
+
+        let mut out = Vec::with_capacity(by_db.len());
+        let mut wide_cache = self.wide_cache.lock();
+
+        for (db, bucket) in by_db {
+            let mut sql = String::from("INSERT INTO");
+            let mut wrote_any = false;
+
+            // 1. Emit narrow sub-table inserts
+            for ((stable_name, subtable), (tag_id, tag_path, tag_meta, rows)) in
+                bucket.narrow_groups
+            {
+                let spec = bucket.specs.get(&stable_name).unwrap();
+                let stable_ident = sanitize_tdengine_ident(&spec.name);
+                let escaped_path = escape_sql_string(&tag_path);
+                let mut tag_vals = vec![tag_id.to_string(), format!("'{escaped_path}'")];
+                for extra in &spec.extra_tags {
+                    let col = sanitize_tdengine_ident(extra);
+                    if col != "tag_id" && col != "tag_path" {
+                        let v = lookup_tag_meta(&tag_meta, extra);
+                        tag_vals.push(format!("'{}'", escape_sql_string(v)));
+                    }
+                }
+                sql.push_str(&format!(
+                    " `{subtable}` USING `{stable_ident}` TAGS ({}) VALUES",
+                    tag_vals.join(", ")
+                ));
+                for pt in rows {
+                    let ts_ms = pt.timestamp_ns / 1_000_000;
+                    let q = pt.quality.code();
+                    match spec.value_schema {
+                        NarrowValueSchema::Universal => {
+                            let (num_val, str_val) = format_universal_val(&pt.value);
+                            sql.push_str(&format!(" ({ts_ms}, {num_val}, {str_val}, {q})"));
+                        }
+                        NarrowValueSchema::Numeric => {
+                            let num_val = format_numeric_val(&pt.value);
+                            sql.push_str(&format!(" ({ts_ms}, {num_val}, {q})"));
+                        }
+                        NarrowValueSchema::Bool => {
+                            let b_val = format_bool_val(&pt.value);
+                            sql.push_str(&format!(" ({ts_ms}, {b_val}, {q})"));
+                        }
+                        NarrowValueSchema::String => {
+                            let s_val = format_string_val(&pt.value);
+                            sql.push_str(&format!(" ({ts_ms}, {s_val}, {q})"));
+                        }
+                    }
+                    wrote_any = true;
+                }
+            }
+
+            // 2. Emit wide (UDT / equipment multi-column) sub-table inserts
+            for (stable_name, pts_and_routes) in bucket.wide_points {
+                let spec = bucket.specs.get(&stable_name).unwrap();
+                if spec.columns.is_empty() {
+                    continue;
+                }
+                let stable_ident = sanitize_tdengine_ident(&spec.name);
+                let window_ms = spec.align_window_ms.unwrap_or(1_000);
+                let carry_forward = spec.carry_forward.unwrap_or(true);
+
+                type EntityBuckets = BTreeMap<i64, HashMap<String, TagValue>>;
+                let mut entities: BTreeMap<String, (BTreeMap<String, String>, EntityBuckets)> =
+                    BTreeMap::new();
+
+                for (pt, route) in pts_and_routes {
+                    let (entity_path, member_name) = resolve_entity_and_member(pt, &route);
+                    let Some(col) = find_wide_column(&spec.columns, &member_name) else {
+                        continue;
+                    };
+                    let ts_ms = pt.timestamp_ns / 1_000_000;
+                    let bucket_ms = if window_ms > 1 {
+                        ts_ms.div_euclid(window_ms as i64) * (window_ms as i64)
+                    } else {
+                        ts_ms
+                    };
+                    let ent = entities
+                        .entry(entity_path)
+                        .or_insert_with(|| (route.tags.clone(), BTreeMap::new()));
+                    ent.1
+                        .entry(bucket_ms)
+                        .or_default()
+                        .insert(col.name.clone(), pt.value.clone());
+                }
+
+                for (entity_path, (tag_meta, ts_buckets)) in entities {
+                    if ts_buckets.is_empty() {
+                        continue;
+                    }
+                    let subtable = sanitize_tdengine_ident(&format!("eq_{entity_path}"));
+                    let escaped_ent = escape_sql_string(&entity_path);
+                    let mut tag_vals = vec![format!("'{escaped_ent}'")];
+                    for extra in &spec.extra_tags {
+                        let col = sanitize_tdengine_ident(extra);
+                        if col != "entity_path" {
+                            let v = lookup_tag_meta(&tag_meta, extra);
+                            tag_vals.push(format!("'{}'", escape_sql_string(v)));
+                        }
+                    }
+
+                    sql.push_str(&format!(
+                        " `{subtable}` USING `{stable_ident}` TAGS ({}) VALUES",
+                        tag_vals.join(", ")
+                    ));
+
+                    let cache_key = (db.clone(), spec.name.clone(), entity_path);
+                    for (bucket_ms, incoming_cols) in ts_buckets {
+                        let row_vals: Vec<String> = if carry_forward {
+                            let state = wide_cache.entry(cache_key.clone()).or_default();
+                            for (k, v) in incoming_cols {
+                                state.insert(k, v);
+                            }
+                            spec.columns
+                                .iter()
+                                .map(|c| {
+                                    state
+                                        .get(&c.name)
+                                        .map(|v| format_typed_sql_val(v, c.data_type))
+                                        .unwrap_or_else(|| "NULL".to_string())
+                                })
+                                .collect()
+                        } else {
+                            spec.columns
+                                .iter()
+                                .map(|c| {
+                                    incoming_cols
+                                        .get(&c.name)
+                                        .map(|v| format_typed_sql_val(v, c.data_type))
+                                        .unwrap_or_else(|| "NULL".to_string())
+                                })
+                                .collect()
+                        };
+
+                        sql.push_str(&format!(" ({bucket_ms}, {})", row_vals.join(", ")));
+                        wrote_any = true;
+                    }
+                }
+            }
+
+            if wrote_any {
+                let specs_vec: Vec<TdengineSuperTableSpec> = bucket.specs.into_values().collect();
+                out.push((db, specs_vec, sql));
+            }
+        }
+
+        out
+    }
+
+    /// Build a TDengine v3 multi-table `INSERT INTO` statement for a single-database batch
+    /// (if points span multiple databases, returns the statements joined by `;\n`).
+    pub fn build_insert_sql(&self, points: &[HistoryPoint]) -> String {
+        let batches = self.build_insert_batches(points);
+        if batches.is_empty() {
+            return String::new();
+        }
+        if batches.len() == 1 {
+            return batches.into_iter().next().unwrap().2;
+        }
+        batches
+            .into_iter()
+            .map(|(_, _, sql)| sql)
+            .collect::<Vec<_>>()
+            .join(";\n")
     }
 
     fn rest_sql_root_url(&self) -> String {
         format!("{}/rest/sql", self.config.endpoint_url.trim_end_matches('/'))
     }
 
-    fn rest_sql_url(&self) -> String {
+    fn rest_sql_url_for(&self, database: &str) -> String {
         format!(
             "{}/rest/sql/{}",
             self.config.endpoint_url.trim_end_matches('/'),
-            sanitize_tdengine_ident(&self.config.database)
+            sanitize_tdengine_ident(database)
         )
+    }
+
+    fn rest_sql_url(&self) -> String {
+        self.rest_sql_url_for(&self.config.database)
     }
 
     async fn exec_rest_sql(&self, url: &str, sql: String) -> Result<()> {
@@ -187,25 +496,42 @@ impl TdengineSink {
         Ok(())
     }
 
-    /// Idempotently create the TDengine database and super-table before the first insert.
+    /// Idempotently create the default TDengine database and default super-table.
     pub async fn ensure_schema(&self) -> Result<()> {
-        if self.schema_initialized.load(Ordering::Acquire) {
+        let spec = self.resolve_spec(&self.config.super_table);
+        let db = self.effective_db_for(&spec);
+        self.ensure_schema_for(&db, &[spec]).await
+    }
+
+    /// Idempotently create `database` and any not-yet-initialized super-tables in `specs`.
+    pub async fn ensure_schema_for(
+        &self,
+        database: &str,
+        specs: &[TdengineSuperTableSpec],
+    ) -> Result<()> {
+        if !self.config.auto_create_schema {
             return Ok(());
         }
-        let db = sanitize_tdengine_ident(&self.config.database);
-        let stable = sanitize_tdengine_ident(&self.config.super_table);
-        let create_db = format!("CREATE DATABASE IF NOT EXISTS `{db}` PRECISION 'ms'");
-        self.exec_rest_sql(&self.rest_sql_root_url(), create_db)
-            .await?;
+        let db_ident = sanitize_tdengine_ident(database);
+        let need_db = !self.initialized_dbs.lock().contains(&db_ident);
+        if need_db {
+            let create_db = format!("CREATE DATABASE IF NOT EXISTS `{db_ident}` PRECISION 'ms'");
+            self.exec_rest_sql(&self.rest_sql_root_url(), create_db)
+                .await?;
+            self.initialized_dbs.lock().insert(db_ident.clone());
+        }
 
-        let create_stable = format!(
-            "CREATE STABLE IF NOT EXISTS `{stable}` \
-             (ts TIMESTAMP, val DOUBLE, str_val NCHAR(1024), quality INT UNSIGNED) \
-             TAGS (tag_id INT UNSIGNED, tag_path NCHAR(256))"
-        );
-        self.exec_rest_sql(&self.rest_sql_url(), create_stable)
-            .await?;
-        self.schema_initialized.store(true, Ordering::Release);
+        for spec in specs {
+            let st_ident = sanitize_tdengine_ident(&spec.name);
+            let key = (db_ident.clone(), st_ident);
+            let need_st = !self.initialized_stables.lock().contains(&key);
+            if need_st {
+                let ddl = self.build_stable_ddl(spec);
+                self.exec_rest_sql(&self.rest_sql_url_for(&db_ident), ddl)
+                    .await?;
+                self.initialized_stables.lock().insert(key);
+            }
+        }
         Ok(())
     }
 }
@@ -227,9 +553,12 @@ impl HistorySink for TdengineSink {
         if points.is_empty() {
             return Ok(());
         }
-        self.ensure_schema().await?;
-        let sql = self.build_insert_sql(points);
-        self.exec_rest_sql(&self.rest_sql_url(), sql).await
+        let batches = self.build_insert_batches(points);
+        for (db, specs, sql) in batches {
+            self.ensure_schema_for(&db, &specs).await?;
+            self.exec_rest_sql(&self.rest_sql_url_for(&db), sql).await?;
+        }
+        Ok(())
     }
 
     async fn health(&self) -> SinkHealth {
@@ -259,6 +588,128 @@ impl HistorySink for TdengineSink {
             },
         }
     }
+}
+
+fn tdengine_sql_type(dt: DataType) -> &'static str {
+    match dt {
+        DataType::Bool => "BOOL",
+        DataType::I32 => "INT",
+        DataType::I64 => "BIGINT",
+        DataType::F32 => "FLOAT",
+        DataType::F64 | DataType::Null => "DOUBLE",
+        DataType::Str => "NCHAR(1024)",
+    }
+}
+
+fn format_universal_val(val: &TagValue) -> (String, String) {
+    match val {
+        TagValue::Null => ("NULL".to_string(), "NULL".to_string()),
+        TagValue::Bool(b) => (
+            if *b { "1" } else { "0" }.to_string(),
+            "NULL".to_string(),
+        ),
+        TagValue::I32(v) => (v.to_string(), "NULL".to_string()),
+        TagValue::I64(v) => (v.to_string(), "NULL".to_string()),
+        TagValue::F32(v) if v.is_finite() => (format!("{v}"), "NULL".to_string()),
+        TagValue::F64(v) if v.is_finite() => (format!("{v}"), "NULL".to_string()),
+        TagValue::F32(_) | TagValue::F64(_) => ("NULL".to_string(), "NULL".to_string()),
+        TagValue::Str(s) => ("NULL".to_string(), format!("'{}'", escape_sql_string(s))),
+    }
+}
+
+fn format_numeric_val(val: &TagValue) -> String {
+    match val {
+        TagValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+        TagValue::I32(v) => v.to_string(),
+        TagValue::I64(v) => v.to_string(),
+        TagValue::F32(v) if v.is_finite() => format!("{v}"),
+        TagValue::F64(v) if v.is_finite() => format!("{v}"),
+        TagValue::Str(s) => s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v}"))
+            .unwrap_or_else(|| "NULL".to_string()),
+        _ => "NULL".to_string(),
+    }
+}
+
+fn format_bool_val(val: &TagValue) -> String {
+    match val {
+        TagValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        TagValue::I32(v) => if *v != 0 { "true" } else { "false" }.to_string(),
+        TagValue::I64(v) => if *v != 0 { "true" } else { "false" }.to_string(),
+        TagValue::F32(v) if v.is_finite() => if *v != 0.0 { "true" } else { "false" }.to_string(),
+        TagValue::F64(v) if v.is_finite() => if *v != 0.0 { "true" } else { "false" }.to_string(),
+        _ => "NULL".to_string(),
+    }
+}
+
+fn format_string_val(val: &TagValue) -> String {
+    match val {
+        TagValue::Null => "NULL".to_string(),
+        TagValue::Str(s) => format!("'{}'", escape_sql_string(s)),
+        TagValue::Bool(b) => format!("'{b}'"),
+        TagValue::I32(v) => format!("'{v}'"),
+        TagValue::I64(v) => format!("'{v}'"),
+        TagValue::F32(v) if v.is_finite() => format!("'{v}'"),
+        TagValue::F64(v) if v.is_finite() => format!("'{v}'"),
+        _ => "NULL".to_string(),
+    }
+}
+
+fn format_typed_sql_val(val: &TagValue, target_type: DataType) -> String {
+    match target_type {
+        DataType::Bool => format_bool_val(val),
+        DataType::I32 | DataType::I64 => match val {
+            TagValue::I32(v) => v.to_string(),
+            TagValue::I64(v) => v.to_string(),
+            TagValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+            TagValue::F32(v) if v.is_finite() => format!("{}", *v as i64),
+            TagValue::F64(v) if v.is_finite() => format!("{}", *v as i64),
+            _ => "NULL".to_string(),
+        },
+        DataType::F32 | DataType::F64 | DataType::Null => format_numeric_val(val),
+        DataType::Str => format_string_val(val),
+    }
+}
+
+fn resolve_entity_and_member(pt: &HistoryPoint, route: &ResolvedRoute) -> (String, String) {
+    if let (Some(ent), Some(mem)) = (&route.entity_path, &route.member_name) {
+        return (ent.clone(), mem.clone());
+    }
+    match pt.tag_path.rsplit_once('/') {
+        Some((parent, leaf)) if !parent.is_empty() && !leaf.is_empty() => {
+            (parent.to_string(), leaf.to_string())
+        }
+        _ => (pt.tag_path.clone(), pt.tag_path.clone()),
+    }
+}
+
+fn find_wide_column<'a>(cols: &'a [WideColumnSpec], member: &str) -> Option<&'a WideColumnSpec> {
+    let mem_sanitized = sanitize_tdengine_ident(member);
+    cols.iter().find(|c| {
+        if let Some(m) = c.member.as_deref() {
+            if m.eq_ignore_ascii_case(member) || sanitize_tdengine_ident(m) == mem_sanitized {
+                return true;
+            }
+        }
+        c.name.eq_ignore_ascii_case(member) || sanitize_tdengine_ident(&c.name) == mem_sanitized
+    })
+}
+
+fn lookup_tag_meta<'a>(tags: &'a BTreeMap<String, String>, key: &str) -> &'a str {
+    if let Some(v) = tags.get(key) {
+        return v.as_str();
+    }
+    let key_lower = key.to_ascii_lowercase();
+    for (k, v) in tags {
+        if k.to_ascii_lowercase() == key_lower {
+            return v.as_str();
+        }
+    }
+    ""
 }
 
 fn sanitize_tdengine_ident(raw: &str) -> String {
@@ -326,6 +777,7 @@ impl Default for QuestDbConfig {
 pub struct QuestDbSink {
     config: QuestDbConfig,
     client: reqwest::Client,
+    router: Arc<HistoryRouter>,
 }
 
 impl QuestDbSink {
@@ -334,26 +786,56 @@ impl QuestDbSink {
             .timeout(Duration::from_millis(config.timeout_ms.max(100)))
             .build()
             .map_err(|e| HistorianError::InvalidConfig(format!("reqwest client error: {e}")))?;
-        Ok(Self { config, client })
+        let router = Arc::new(HistoryRouter::single_target(config.measurement.clone()));
+        Ok(Self {
+            config,
+            client,
+            router,
+        })
+    }
+
+    /// Attach a [`HistoryRouter`] so `history_target` and routing rules dispatch points to multiple
+    /// QuestDB tables/measurements and emit custom metadata tags.
+    pub fn with_router(mut self, router: Arc<HistoryRouter>) -> Self {
+        self.router = router;
+        self
     }
 
     /// Encode a batch of [`HistoryPoint`]s into InfluxDB Line Protocol (nanosecond precision).
     pub fn encode_ilp_batch(&self, points: &[HistoryPoint]) -> String {
-        encode_ilp_lines(&self.config.measurement, points)
+        encode_ilp_lines_with_router(&self.router, points)
     }
 }
 
-/// Shared nanosecond-precision InfluxDB Line Protocol encoder used by [`QuestDbSink`] & [`InfluxDbSink`].
+/// Shared nanosecond-precision InfluxDB Line Protocol encoder targeting a single `measurement_name`.
 pub fn encode_ilp_lines(measurement_name: &str, points: &[HistoryPoint]) -> String {
-    let measurement = escape_ilp_measurement(measurement_name);
-    let mut out = String::with_capacity(points.len() * 96);
+    let router = HistoryRouter::single_target(measurement_name);
+    encode_ilp_lines_with_router(&router, points)
+}
+
+/// Nanosecond-precision InfluxDB Line Protocol encoder routing each point via [`HistoryRouter`]
+/// into per-tag measurements with optional custom metadata tags.
+pub fn encode_ilp_lines_with_router(router: &HistoryRouter, points: &[HistoryPoint]) -> String {
+    let mut out = String::with_capacity(points.len() * 112);
 
     for pt in points {
+        let route = router.resolve_point(pt);
+        let measurement = escape_ilp_measurement(&route.target);
         let tag_path = if pt.tag_path.is_empty() {
             format!("tag_{}", pt.tag_id.raw())
         } else {
             escape_ilp_tag(&pt.tag_path)
         };
+
+        let mut extra_ilp_tags = String::new();
+        for (k, v) in &route.tags {
+            if k != "tag_id" && k != "tag_path" && !k.is_empty() && !v.is_empty() {
+                extra_ilp_tags.push(',');
+                extra_ilp_tags.push_str(&escape_ilp_tag(k));
+                extra_ilp_tags.push('=');
+                extra_ilp_tags.push_str(&escape_ilp_tag(v));
+            }
+        }
 
         let value_field = match &pt.value {
             TagValue::Null => "is_null=t".to_string(),
@@ -367,7 +849,7 @@ pub fn encode_ilp_lines(measurement_name: &str, points: &[HistoryPoint]) -> Stri
         };
 
         out.push_str(&format!(
-            "{measurement},tag_id={},tag_path={tag_path} {value_field},quality={}i {}\n",
+            "{measurement},tag_id={},tag_path={tag_path}{extra_ilp_tags} {value_field},quality={}i {}\n",
             pt.tag_id.raw(),
             pt.quality.code(),
             pt.timestamp_ns
@@ -543,6 +1025,7 @@ impl Default for InfluxDbConfig {
 pub struct InfluxDbSink {
     config: InfluxDbConfig,
     client: reqwest::Client,
+    router: Arc<HistoryRouter>,
 }
 
 impl InfluxDbSink {
@@ -557,7 +1040,19 @@ impl InfluxDbSink {
             .timeout(Duration::from_millis(config.timeout_ms.max(100)))
             .build()
             .map_err(|e| HistorianError::InvalidConfig(format!("reqwest client error: {e}")))?;
-        Ok(Self { config, client })
+        let router = Arc::new(HistoryRouter::single_target(config.measurement.clone()));
+        Ok(Self {
+            config,
+            client,
+            router,
+        })
+    }
+
+    /// Attach a [`HistoryRouter`] so `history_target` and routing rules dispatch points to multiple
+    /// InfluxDB measurements with custom metadata tags.
+    pub fn with_router(mut self, router: Arc<HistoryRouter>) -> Self {
+        self.router = router;
+        self
     }
 
     /// Resolve the concrete InfluxDB write URL (`/api/v2/write?org=...&bucket=...&precision=ns`
@@ -602,7 +1097,7 @@ impl InfluxDbSink {
     }
 
     pub fn encode_ilp_batch(&self, points: &[HistoryPoint]) -> String {
-        encode_ilp_lines(&self.config.measurement, points)
+        encode_ilp_lines_with_router(&self.router, points)
     }
 }
 
@@ -1170,5 +1665,405 @@ mod tests {
             Quality::BAD,
         )]);
         assert!(line.contains("is_null=t,quality=0i"));
+    }
+
+    #[test]
+    fn tdengine_multi_supertable_narrow_wide_and_multi_db_sql_generation() {
+        use crate::router::resolve_super_table_specs;
+        use suremimi_core_types::{DeadbandMode, TagDefinition, UdtDefinition, UdtMember};
+
+        let udts = vec![UdtDefinition {
+            name: "OvenZone".into(),
+            description: None,
+            parameters: vec![],
+            history_target: None,
+            history_tags: BTreeMap::new(),
+            members: vec![
+                UdtMember {
+                    name: "ActTemp".into(),
+                    data_type: DataType::F64,
+                    unit: Some("C".into()),
+                    deadband_mode: DeadbandMode::None,
+                    deadband_value: 0.0,
+                    scan_class: "default_1000ms".into(),
+                    source_address_template: None,
+                    expression: None,
+                    writable: false,
+                    history_enabled: true,
+                    history_target: None,
+                    history_tags: BTreeMap::new(),
+                },
+                UdtMember {
+                    name: "BurnerOn".into(),
+                    data_type: DataType::Bool,
+                    unit: None,
+                    deadband_mode: DeadbandMode::None,
+                    deadband_value: 0.0,
+                    scan_class: "default_1000ms".into(),
+                    source_address_template: None,
+                    expression: None,
+                    writable: false,
+                    history_enabled: true,
+                    history_target: None,
+                    history_tags: BTreeMap::new(),
+                },
+            ],
+        }];
+
+        let raw_specs = vec![
+            TdengineSuperTableSpec {
+                name: "st_analog".into(),
+                database: None,
+                mode: SuperTableMode::Narrow,
+                value_schema: NarrowValueSchema::Numeric,
+                udt_name: None,
+                columns: Vec::new(),
+                align_window_ms: None,
+                carry_forward: None,
+                extra_tags: vec!["workshop".into(), "device".into(), "unit".into()],
+            },
+            TdengineSuperTableSpec {
+                name: "st_discrete".into(),
+                database: None,
+                mode: SuperTableMode::Narrow,
+                value_schema: NarrowValueSchema::Bool,
+                udt_name: None,
+                columns: Vec::new(),
+                align_window_ms: None,
+                carry_forward: None,
+                extra_tags: vec!["workshop".into()],
+            },
+            TdengineSuperTableSpec {
+                name: "st_string".into(),
+                database: None,
+                mode: SuperTableMode::Narrow,
+                value_schema: NarrowValueSchema::String,
+                udt_name: None,
+                columns: Vec::new(),
+                align_window_ms: None,
+                carry_forward: None,
+                extra_tags: Vec::new(),
+            },
+            TdengineSuperTableSpec {
+                name: "st_oven_zone".into(),
+                database: Some("suremimi_process".into()),
+                mode: SuperTableMode::Wide,
+                value_schema: NarrowValueSchema::Universal,
+                udt_name: Some("OvenZone".into()),
+                columns: Vec::new(),
+                align_window_ms: Some(1000),
+                carry_forward: Some(true),
+                extra_tags: vec!["workshop".into(), "device".into()],
+            },
+        ];
+
+        let (specs, udt_auto) = resolve_super_table_specs(&raw_specs, &udts);
+        let oven_spec = specs.iter().find(|s| s.name == "st_oven_zone").unwrap();
+        assert_eq!(oven_spec.columns.len(), 2);
+
+        let expanded = vec![
+            TagDefinition {
+                path: "Plant/Paint/Oven/Zone1/ActTemp".into(),
+                data_type: DataType::F64,
+                unit: Some("C".into()),
+                deadband_mode: DeadbandMode::None,
+                deadband_value: 0.0,
+                scan_class: "default_1000ms".into(),
+                device: Some("PLC_OVEN_01".into()),
+                source_address: None,
+                expression: None,
+                writable: false,
+                history_enabled: true,
+                history_target: None,
+                history_tags: BTreeMap::new(),
+                entity_path: Some("Plant/Paint/Oven/Zone1".into()),
+                member_name: Some("ActTemp".into()),
+                udt_name: Some("OvenZone".into()),
+                initial_value: None,
+            },
+            TagDefinition {
+                path: "Plant/Paint/Oven/Zone1/BurnerOn".into(),
+                data_type: DataType::Bool,
+                unit: None,
+                deadband_mode: DeadbandMode::None,
+                deadband_value: 0.0,
+                scan_class: "default_1000ms".into(),
+                device: Some("PLC_OVEN_01".into()),
+                source_address: None,
+                expression: None,
+                writable: false,
+                history_enabled: true,
+                history_target: None,
+                history_tags: BTreeMap::new(),
+                entity_path: Some("Plant/Paint/Oven/Zone1".into()),
+                member_name: Some("BurnerOn".into()),
+                udt_name: Some("OvenZone".into()),
+                initial_value: None,
+            },
+            TagDefinition {
+                path: "Plant/Energy/PowerKW".into(),
+                data_type: DataType::F64,
+                unit: Some("kW".into()),
+                deadband_mode: DeadbandMode::None,
+                deadband_value: 0.0,
+                scan_class: "default_1000ms".into(),
+                device: Some("MODBUS_01".into()),
+                source_address: None,
+                expression: None,
+                writable: false,
+                history_enabled: true,
+                history_target: Some("st_analog".into()),
+                history_tags: BTreeMap::new(),
+                entity_path: None,
+                member_name: None,
+                udt_name: None,
+                initial_value: None,
+            },
+        ];
+
+        let rules = vec![
+            HistoryRouteRule {
+                match_udt: None,
+                match_path: None,
+                match_data_type: vec![DataType::Bool],
+                target: "st_discrete".into(),
+                extra_tags: BTreeMap::new(),
+            },
+            HistoryRouteRule {
+                match_udt: None,
+                match_path: None,
+                match_data_type: vec![DataType::Str],
+                target: "st_string".into(),
+                extra_tags: BTreeMap::new(),
+            },
+        ];
+
+        let router = Arc::new(HistoryRouter::from_expanded_tags(
+            "st_analog",
+            rules,
+            &expanded,
+            udt_auto,
+            BTreeMap::from([("workshop".into(), "PaintShop".into())]),
+        ));
+
+        let sink = TdengineSink::new(TdengineConfig {
+            super_table: "st_analog".into(),
+            super_tables: specs.clone(),
+            ..TdengineConfig::default()
+        })
+        .unwrap()
+        .with_router(router.clone());
+
+        let ddl_analog = sink.build_stable_ddl(&specs[0]);
+        assert!(ddl_analog.contains("(ts TIMESTAMP, val DOUBLE, quality INT UNSIGNED)"));
+        assert!(ddl_analog.contains("`workshop` NCHAR(128)"));
+        assert!(ddl_analog.contains("`device` NCHAR(128)"));
+        assert!(ddl_analog.contains("`unit` NCHAR(128)"));
+
+        let ddl_wide = sink.build_stable_ddl(&specs[3]);
+        assert!(ddl_wide.contains("`st_oven_zone`"));
+        assert!(ddl_wide.contains("`acttemp` DOUBLE"));
+        assert!(ddl_wide.contains("`burneron` BOOL"));
+        assert!(ddl_wide.contains(
+            "TAGS (entity_path NCHAR(256), `workshop` NCHAR(128), `device` NCHAR(128))"
+        ));
+
+        let pts = vec![
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Energy/PowerKW",
+                TagValue::F64(42.5),
+                1_700_000_001_100_000_000,
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(2),
+                "Plant/Conveyor/Running",
+                TagValue::Bool(true),
+                1_700_000_001_200_000_000,
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(3),
+                "Plant/AVI/VinCode",
+                TagValue::Str(Arc::from("VIN-001")),
+                1_700_000_001_300_000_000,
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(4),
+                "Plant/Paint/Oven/Zone1/ActTemp",
+                TagValue::F64(185.2),
+                1_700_000_001_150_000_000,
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(5),
+                "Plant/Paint/Oven/Zone1/BurnerOn",
+                TagValue::Bool(true),
+                1_700_000_001_850_000_000,
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(4),
+                "Plant/Paint/Oven/Zone1/ActTemp",
+                TagValue::F64(186.0),
+                1_700_000_002_250_000_000,
+                Quality::GOOD,
+            ),
+        ];
+
+        let batches = sink.build_insert_batches(&pts);
+        assert_eq!(batches.len(), 2);
+
+        let (_, _, sql_main) = batches.iter().find(|(db, _, _)| db == "suremimi").unwrap();
+        let qg = Quality::GOOD.code();
+        assert!(sql_main.contains(&format!(
+            "USING `st_analog` TAGS (1, 'Plant/Energy/PowerKW', 'PaintShop', 'MODBUS_01', 'kW') VALUES (1700000001100, 42.5, {qg})"
+        )));
+        assert!(sql_main.contains(&format!(
+            "USING `st_discrete` TAGS (2, 'Plant/Conveyor/Running', 'PaintShop') VALUES (1700000001200, true, {qg})"
+        )));
+        assert!(sql_main.contains(&format!(
+            "USING `st_string` TAGS (3, 'Plant/AVI/VinCode') VALUES (1700000001300, 'VIN-001', {qg})"
+        )));
+
+        let (_, _, sql_proc) = batches
+            .iter()
+            .find(|(db, _, _)| db == "suremimi_process")
+            .unwrap();
+        assert!(sql_proc.contains(
+            "USING `st_oven_zone` TAGS ('Plant/Paint/Oven/Zone1', 'PaintShop', 'PLC_OVEN_01') VALUES"
+        ));
+        assert!(sql_proc.contains("(1700000001000, 185.2, true)"));
+        assert!(sql_proc.contains("(1700000002000, 186, true)"));
+
+        let ilp = encode_ilp_lines_with_router(&router, &pts);
+        assert!(ilp.contains("st_analog,tag_id=1,tag_path=Plant/Energy/PowerKW"));
+        assert!(ilp.contains("device=MODBUS_01"));
+        assert!(ilp.contains("st_discrete,tag_id=2,tag_path=Plant/Conveyor/Running"));
+        assert!(ilp.contains("st_string,tag_id=3,tag_path=Plant/AVI/VinCode"));
+        assert!(ilp.contains("st_oven_zone,tag_id=4,tag_path=Plant/Paint/Oven/Zone1/ActTemp"));
+    }
+
+    #[tokio::test]
+    async fn tdengine_live_mock_multi_db_and_multi_supertable_delivery() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cap_srv = Arc::clone(&captured);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..6 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req_str.lines().next().unwrap_or("").to_string();
+                let body = req_str
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_string())
+                    .unwrap_or_default();
+                cap_srv.lock().push((first_line, body));
+
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nConnection: close\r\n\r\n{\"code\":0}";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let specs = vec![
+            TdengineSuperTableSpec {
+                name: "st_analog".into(),
+                database: None,
+                mode: SuperTableMode::Narrow,
+                value_schema: NarrowValueSchema::Numeric,
+                udt_name: None,
+                columns: Vec::new(),
+                align_window_ms: None,
+                carry_forward: None,
+                extra_tags: Vec::new(),
+            },
+            TdengineSuperTableSpec {
+                name: "st_energy".into(),
+                database: Some("suremimi_energy".into()),
+                mode: SuperTableMode::Narrow,
+                value_schema: NarrowValueSchema::Numeric,
+                udt_name: None,
+                columns: Vec::new(),
+                align_window_ms: None,
+                carry_forward: None,
+                extra_tags: Vec::new(),
+            },
+        ];
+
+        let router = Arc::new(HistoryRouter::from_expanded_tags(
+            "st_analog",
+            vec![HistoryRouteRule {
+                match_udt: None,
+                match_path: Some("Plant/Energy/**".into()),
+                match_data_type: Vec::new(),
+                target: "st_energy".into(),
+                extra_tags: BTreeMap::new(),
+            }],
+            &[],
+            HashMap::new(),
+            BTreeMap::new(),
+        ));
+
+        let sink = TdengineSink::new(TdengineConfig {
+            endpoint_url: format!("http://{addr}"),
+            database: "suremimi".into(),
+            super_table: "st_analog".into(),
+            super_tables: specs,
+            ..TdengineConfig::default()
+        })
+        .unwrap()
+        .with_router(router);
+
+        sink.write_batch(&[
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Line1/Speed",
+                TagValue::F64(12.3),
+                1_700_000_000_000_000_000,
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(2),
+                "Plant/Energy/Main/KW",
+                TagValue::F64(88.5),
+                1_700_000_000_000_000_000,
+                Quality::GOOD,
+            ),
+        ])
+        .await
+        .unwrap();
+
+        srv.await.unwrap();
+        let reqs = captured.lock().clone();
+        assert_eq!(reqs.len(), 6);
+        assert!(reqs
+            .iter()
+            .any(|(h, b)| h.contains("/rest/sql ") && b.contains("CREATE DATABASE IF NOT EXISTS `suremimi`")));
+        assert!(reqs
+            .iter()
+            .any(|(h, b)| h.contains("/rest/sql ") && b.contains("CREATE DATABASE IF NOT EXISTS `suremimi_energy`")));
+        assert!(reqs
+            .iter()
+            .any(|(h, b)| h.contains("/rest/sql/suremimi ") && b.contains("CREATE STABLE IF NOT EXISTS `st_analog`")));
+        assert!(reqs
+            .iter()
+            .any(|(h, b)| h.contains("/rest/sql/suremimi_energy ") && b.contains("CREATE STABLE IF NOT EXISTS `st_energy`")));
+        assert!(reqs
+            .iter()
+            .any(|(h, b)| h.contains("/rest/sql/suremimi ") && b.contains("USING `st_analog`")));
+        assert!(reqs
+            .iter()
+            .any(|(h, b)| h.contains("/rest/sql/suremimi_energy ") && b.contains("USING `st_energy`")));
     }
 }

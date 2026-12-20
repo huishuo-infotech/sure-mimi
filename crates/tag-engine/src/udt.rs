@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use suremimi_core_types::{
-    DataType, ProjectConfig, Quality, TagDefinition, TagId, TagValue, UdtDefinition,
+    DataType, ProjectConfig, Quality, TagDefinition, TagId, TagOverride, TagValue, UdtDefinition,
 };
 
 fn current_epoch_ns() -> i64 {
@@ -95,6 +95,24 @@ pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>
                 .as_deref()
                 .map(|tpl| substitute_template(tpl, &inst.parameters));
 
+            // Precedence: member > instance > UDT definition
+            let history_target = member
+                .history_target
+                .clone()
+                .or_else(|| inst.history_target.clone())
+                .or_else(|| udt.history_target.clone());
+
+            let mut history_tags = BTreeMap::new();
+            for (k, v) in &udt.history_tags {
+                history_tags.insert(k.clone(), substitute_template(v, &inst.parameters));
+            }
+            for (k, v) in &inst.history_tags {
+                history_tags.insert(k.clone(), substitute_template(v, &inst.parameters));
+            }
+            for (k, v) in &member.history_tags {
+                history_tags.insert(k.clone(), substitute_template(v, &inst.parameters));
+            }
+
             out.push(TagDefinition {
                 path: full_path,
                 data_type: member.data_type,
@@ -107,6 +125,11 @@ pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>
                 expression,
                 writable: member.writable,
                 history_enabled: member.history_enabled,
+                history_target,
+                history_tags,
+                entity_path: Some(base.to_string()),
+                member_name: Some(member.name.clone()),
+                udt_name: Some(udt.name.clone()),
                 initial_value: None,
             });
         }
@@ -119,7 +142,48 @@ pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>
         out.push(tag.clone());
     }
 
+    if !project.tag_overrides.is_empty() {
+        for tag in &mut out {
+            if let Some(ov) = project.tag_overrides.get(&tag.path) {
+                apply_tag_override(tag, ov);
+            }
+        }
+    }
+
     Ok(out)
+}
+
+fn apply_tag_override(tag: &mut TagDefinition, ov: &TagOverride) {
+    if ov.device.is_some() {
+        tag.device = ov.device.clone();
+    }
+    if ov.source_address.is_some() {
+        tag.source_address = ov.source_address.clone();
+    }
+    if let Some(sc) = &ov.scan_class {
+        tag.scan_class = sc.clone();
+    }
+    if let Some(dm) = ov.deadband_mode {
+        tag.deadband_mode = dm;
+    }
+    if let Some(dv) = ov.deadband_value {
+        tag.deadband_value = dv;
+    }
+    if let Some(w) = ov.writable {
+        tag.writable = w;
+    }
+    if let Some(he) = ov.history_enabled {
+        tag.history_enabled = he;
+    }
+    if ov.history_target.is_some() {
+        tag.history_target = ov.history_target.clone();
+    }
+    for (k, v) in &ov.history_tags {
+        tag.history_tags.insert(k.clone(), v.clone());
+    }
+    if ov.initial_value.is_some() {
+        tag.initial_value = ov.initial_value.clone();
+    }
 }
 
 /// Compile a `ProjectConfig`, validate any YAML tag expressions, bulk-register all expanded
@@ -191,6 +255,8 @@ mod tests {
             name: "WeldRobot".into(),
             description: Some("Spot welding robot".into()),
             parameters: vec!["db".into()],
+            history_target: Some("st_weld_robot".into()),
+            history_tags: BTreeMap::from([("cell".into(), "DB{{db}}".into())]),
             members: vec![
                 UdtMember {
                     name: "Current".into(),
@@ -203,6 +269,8 @@ mod tests {
                     expression: None,
                     writable: false,
                     history_enabled: true,
+                    history_target: None,
+                    history_tags: BTreeMap::new(),
                 },
                 UdtMember {
                     name: "Fault".into(),
@@ -215,6 +283,8 @@ mod tests {
                     expression: None,
                     writable: false,
                     history_enabled: true,
+                    history_target: Some("st_discrete".into()),
+                    history_tags: BTreeMap::new(),
                 },
             ],
         });
@@ -226,6 +296,8 @@ mod tests {
             udt_name: "WeldRobot".into(),
             device: Some("PLC_WELD_L1".into()),
             parameters: params,
+            history_target: None,
+            history_tags: BTreeMap::from([("line".into(), "L1".into())]),
         });
 
         let tags = expand_project_tags(&project).unwrap();
@@ -235,6 +307,13 @@ mod tests {
             tags[0].source_address.as_deref(),
             Some("\"DB_101\".WeldCurrent")
         );
+        assert_eq!(tags[0].history_target.as_deref(), Some("st_weld_robot"));
+        assert_eq!(tags[0].entity_path.as_deref(), Some("Plant/Weld/Line01/Rob01"));
+        assert_eq!(tags[0].member_name.as_deref(), Some("Current"));
+        assert_eq!(tags[0].udt_name.as_deref(), Some("WeldRobot"));
+        assert_eq!(tags[0].history_tags.get("cell").map(String::as_str), Some("DB101"));
+        assert_eq!(tags[0].history_tags.get("line").map(String::as_str), Some("L1"));
+        assert_eq!(tags[1].history_target.as_deref(), Some("st_discrete"));
     }
 
     #[test]
@@ -252,6 +331,11 @@ mod tests {
             expression: None,
             writable: true,
             history_enabled: true,
+            history_target: None,
+            history_tags: BTreeMap::new(),
+            entity_path: None,
+            member_name: None,
+            udt_name: None,
             initial_value: Some(TagValue::I64(180)),
         });
         project.tags.push(TagDefinition {
@@ -266,6 +350,11 @@ mod tests {
             expression: Some("x * 1.8 + 32.0".into()),
             writable: false,
             history_enabled: true,
+            history_target: None,
+            history_tags: BTreeMap::new(),
+            entity_path: None,
+            member_name: None,
+            udt_name: None,
             initial_value: None,
         });
 
@@ -291,6 +380,11 @@ mod tests {
             expression: Some("x + * )(".into()),
             writable: false,
             history_enabled: false,
+            history_target: None,
+            history_tags: BTreeMap::new(),
+            entity_path: None,
+            member_name: None,
+            udt_name: None,
             initial_value: None,
         });
         assert!(matches!(

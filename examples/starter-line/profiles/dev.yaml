@@ -1,0 +1,19 @@
+# Development / local lab profile (`suremimi serve --config-dir examples/starter-line --profile dev`)
+description: "Local loopback development with in-memory historian and built-in demo simulator device"
+
+server:
+  bind: "127.0.0.1:8091"
+  read_only: false
+
+historian:
+  sink: "memory"
+
+devices_override:
+  SIM_DEMO_LINE:
+    enabled: true
+  OPCUA_PAINT_01:
+    enabled: false
+  PLC_WELD_L1:
+    enabled: false
+  MODBUS_POWER_01:
+    enabled: false

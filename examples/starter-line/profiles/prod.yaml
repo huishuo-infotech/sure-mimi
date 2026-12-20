@@ -1,0 +1,34 @@
+# Production shop-floor profile (`suremimi serve --config-dir examples/starter-line --profile prod`)
+description: "Production edge gateway: LAN auth, TDengine multi-supertable historian, Sparkplug B MQTT, physical PLC drivers"
+
+server:
+  bind: "0.0.0.0:8091"
+  api_token: "${SUREMIMI_API_TOKEN}"
+  read_only: false
+  no_sim: true
+
+historian:
+  sink: "tdengine"
+  tdengine:
+    endpoint_url: "${SUREMIMI_TDENGINE_URL:-http://10.10.10.40:6041}"
+    password: "${SUREMIMI_TDENGINE_PASS:-taosdata}"
+
+mqtt:
+  url: "${SUREMIMI_MQTT_URL}"
+  format: "sparkplug_b"
+  group_id: "Plant-A"
+  qos: 1
+
+upstream:
+  augen_url: "${SUREMIMI_AUGEN_URL}"
+  gan_token: "${SUREMIMI_GAN_TOKEN}"
+
+devices_override:
+  SIM_DEMO_LINE:
+    enabled: false
+  OPCUA_PAINT_01:
+    enabled: true
+  PLC_WELD_L1:
+    enabled: true
+  MODBUS_POWER_01:
+    enabled: true

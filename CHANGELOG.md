@@ -2,6 +2,19 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Unified Declarative `runtime.yaml` & `${ENV}` Interpolation**: All `suremimi serve` runtime parameters (`node`, `server`, `historian`, `mqtt`, `upstream`) can now be configured declaratively in `runtime.yaml` (or `project.yaml: runtime:`) with `${VAR}`, `${VAR:-default}`, `${VAR:?error}`, and `$$` interpolation, following deterministic 4-layer precedence (`CLI > Env > Active Profiles > Base runtime.yaml > Default`).
+- **Multi-Profile Overlay Engine (`--profile prod,line-b` / `SUREMIMI_PROFILES`)**: Stack multiple profiles from `profiles/<name>.yaml` in order with deep-merging of `runtime`, `devices_override`, `instances_override`, `tags_override`, and additive topology items; added `suremimi config validate <dir> --profile ... --print-effective` with automatic secret redaction and per-tag historian routing inspection.
+- **Multi-Supertable & Multi-Database TDengine Historian (Narrow + UDT Wide) + Cross-Sink Routing**:
+  - `TdengineSink` now supports multiple named super-tables across separate TDengine databases (`KEEP`/`DURATION` isolation), both **narrow type-specialized schemas** (`numeric` / `bool` / `string` / `universal`) with custom `extra_tags` AND **UDT multi-column wide super-tables** (`mode: wide`, automatic column derivation from `udt_name`, `align_window_ms` time-bucket coalescing, and `carry_forward` partial COV state merging).
+  - Shared `HistoryRouter` routes `history_target` / `history_tags` and glob/UDT/data-type rules consistently across **TDengine**, **QuestDB**, and **InfluxDB** without altering Disk WAL binary compatibility.
+- **Starter Project Upgrades**: Added `runtime.yaml` and `profiles/{dev,prod,line-b}.yaml` to `examples/starter-line/` and `suremimi init`.
+
+### Fixed
+- **`resolve_python_sdk_dir` Ancestor Traversal**: Walk up both executable and working-directory ancestors so `cargo test --workspace` resolves `python/sdk` reliably on GitHub Actions Linux runners and nested crate directories.
+
 ## [0.1.0] - 2026-12-20
 
 ### Added

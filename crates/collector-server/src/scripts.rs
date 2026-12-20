@@ -386,20 +386,15 @@ pub fn resolve_python_sdk_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
-            candidates.push(exe_dir.join("python").join("sdk"));
-            if let Some(p1) = exe_dir.parent() {
-                candidates.push(p1.join("python").join("sdk"));
-                if let Some(p2) = p1.parent() {
-                    candidates.push(p2.join("python").join("sdk"));
-                    if let Some(p3) = p2.parent() {
-                        candidates.push(p3.join("python").join("sdk"));
-                    }
-                }
+            for ancestor in exe_dir.ancestors().take(6) {
+                candidates.push(ancestor.join("python").join("sdk"));
             }
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("python").join("sdk"));
+        for ancestor in cwd.ancestors().take(5) {
+            candidates.push(ancestor.join("python").join("sdk"));
+        }
     }
 
     for cand in candidates {

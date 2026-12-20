@@ -4,7 +4,10 @@ pub mod sqlite;
 pub mod yaml;
 
 pub use sqlite::SqliteConfigStore;
-pub use yaml::{export_to_dir, load_from_dir, write_starter_project};
+pub use yaml::{
+    export_to_dir, interpolate_env_vars, list_profiles, load_from_dir,
+    load_from_dir_with_profiles, write_starter_project,
+};
 
 use thiserror::Error;
 
@@ -20,4 +23,12 @@ pub enum StorageConfigError {
     Json(#[from] serde_json::Error),
     #[error("missing required project file: {0}")]
     MissingProjectFile(String),
+    #[error("profile `{profile}` not found in `{dir}` (available: {available})")]
+    ProfileNotFound {
+        profile: String,
+        dir: String,
+        available: String,
+    },
+    #[error("required environment variable `{var}` is missing or empty: {message}")]
+    MissingEnvVar { var: String, message: String },
 }

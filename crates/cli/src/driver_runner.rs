@@ -800,6 +800,8 @@ mod tests {
             name: "modbus-runner-test".into(),
             version: "0.1.0".into(),
             description: None,
+            active_profiles: Vec::new(),
+            runtime: Default::default(),
             scan_classes: vec![ScanClassConfig {
                 name: "fast_50ms".into(),
                 interval_ms: 50,
@@ -826,8 +828,14 @@ mod tests {
                 expression: None,
                 writable: true,
                 history_enabled: false,
+                history_target: None,
+                history_tags: BTreeMap::new(),
+                entity_path: None,
+                member_name: None,
+                udt_name: None,
                 initial_value: None,
             }],
+            tag_overrides: BTreeMap::new(),
         };
 
         let engine = Arc::new(TagEngine::with_capacity(32, 48));
@@ -903,6 +911,8 @@ mod tests {
             name: "yaml-expr-runtime-test".into(),
             version: "0.1.0".into(),
             description: None,
+            active_profiles: Vec::new(),
+            runtime: Default::default(),
             scan_classes: vec![ScanClassConfig {
                 name: "fast_50ms".into(),
                 interval_ms: 50,
@@ -931,6 +941,11 @@ mod tests {
                     expression: None,
                     writable: true,
                     history_enabled: false,
+                    history_target: None,
+                    history_tags: BTreeMap::new(),
+                    entity_path: None,
+                    member_name: None,
+                    udt_name: None,
                     initial_value: Some(TagValue::F64(100.0)),
                 },
                 // 2. Reactive YAML derived expression tag (source_address = upstream UNS path)
@@ -946,6 +961,11 @@ mod tests {
                     expression: Some("x * 1.8 + 32.0".into()),
                     writable: false,
                     history_enabled: false,
+                    history_target: None,
+                    history_tags: BTreeMap::new(),
+                    entity_path: None,
+                    member_name: None,
+                    udt_name: None,
                     initial_value: None,
                 },
                 // 3. Inline device-bound scaling expression (2450 * 0.1 = 245.0)
@@ -961,6 +981,11 @@ mod tests {
                     expression: Some("x * 0.1".into()),
                     writable: false,
                     history_enabled: false,
+                    history_target: None,
+                    history_tags: BTreeMap::new(),
+                    entity_path: None,
+                    member_name: None,
+                    udt_name: None,
                     initial_value: None,
                 },
                 // 4. Standalone constant YAML expression tag
@@ -976,9 +1001,15 @@ mod tests {
                     expression: Some("2.0 * 3.5".into()),
                     writable: false,
                     history_enabled: false,
+                    history_target: None,
+                    history_tags: BTreeMap::new(),
+                    entity_path: None,
+                    member_name: None,
+                    udt_name: None,
                     initial_value: None,
                 },
             ],
+            tag_overrides: BTreeMap::new(),
         };
 
         let engine = Arc::new(TagEngine::with_capacity(32, 48));

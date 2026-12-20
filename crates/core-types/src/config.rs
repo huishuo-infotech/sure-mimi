@@ -1,6 +1,6 @@
 //! Declarative Git-first configuration schemas for SureMimi projects, UDTs, tags, and devices.
 
-use crate::{DataType, TagValue};
+use crate::{DataType, RuntimeConfig, TagOverride, TagValue};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -80,6 +80,12 @@ pub struct UdtMember {
     pub writable: bool,
     #[serde(default)]
     pub history_enabled: bool,
+    /// Optional explicit historian destination (TDengine super-table or QuestDB/InfluxDB measurement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_target: Option<String>,
+    /// Optional per-member metadata tags attached when archiving to time-series sinks.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history_tags: BTreeMap<String, String>,
 }
 
 fn default_scan_class() -> String {
@@ -94,6 +100,12 @@ pub struct UdtDefinition {
     pub description: Option<String>,
     #[serde(default)]
     pub parameters: Vec<String>,
+    /// Optional default historian target inherited by all members of this UDT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_target: Option<String>,
+    /// Optional default metadata tags inherited by all instances/members of this UDT.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history_tags: BTreeMap<String, String>,
     pub members: Vec<UdtMember>,
 }
 
@@ -106,6 +118,12 @@ pub struct UdtInstanceConfig {
     pub device: Option<String>,
     #[serde(default)]
     pub parameters: BTreeMap<String, String>,
+    /// Optional per-instance historian target overriding the UDT default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_target: Option<String>,
+    /// Optional per-instance metadata tags (merged over UDT tags; supports `{{param}}` templates).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history_tags: BTreeMap<String, String>,
 }
 
 /// Standalone or expanded concrete tag definition.
@@ -131,6 +149,21 @@ pub struct TagDefinition {
     pub writable: bool,
     #[serde(default)]
     pub history_enabled: bool,
+    /// Optional explicit historian target (TDengine super-table or QuestDB/InfluxDB measurement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_target: Option<String>,
+    /// Optional metadata tags forwarded to time-series sinks (TDengine `TAGS` / ILP tags).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history_tags: BTreeMap<String, String>,
+    /// Populated during UDT expansion: parent entity UNS base path (used for wide super-table sub-tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_path: Option<String>,
+    /// Populated during UDT expansion: UDT member field name (used as wide super-table column key).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_name: Option<String>,
+    /// Populated during UDT expansion: originating UDT type name (used for `match_udt` routing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udt_name: Option<String>,
     #[serde(default)]
     pub initial_value: Option<TagValue>,
 }
@@ -143,6 +176,12 @@ pub struct ProjectConfig {
     pub version: String,
     #[serde(default)]
     pub description: Option<String>,
+    /// Optional active profile names applied while loading this effective project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_profiles: Vec<String>,
+    /// Declarative runtime configuration (`runtime.yaml` or embedded in `project.yaml`).
+    #[serde(default, skip_serializing_if = "RuntimeConfig::is_empty")]
+    pub runtime: RuntimeConfig,
     #[serde(default)]
     pub scan_classes: Vec<ScanClassConfig>,
     #[serde(default)]
@@ -153,6 +192,9 @@ pub struct ProjectConfig {
     pub udt_instances: Vec<UdtInstanceConfig>,
     #[serde(default)]
     pub tags: Vec<TagDefinition>,
+    /// Optional post-expansion tag overrides injected by active profiles (`tags_override`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_overrides: BTreeMap<String, TagOverride>,
 }
 
 fn default_version() -> String {
@@ -165,6 +207,8 @@ impl Default for ProjectConfig {
             name: "suremimi-project".to_string(),
             version: default_version(),
             description: None,
+            active_profiles: Vec::new(),
+            runtime: RuntimeConfig::default(),
             scan_classes: vec![
                 ScanClassConfig {
                     name: "fast_100ms".to_string(),
@@ -186,6 +230,7 @@ impl Default for ProjectConfig {
             udts: Vec::new(),
             udt_instances: Vec::new(),
             tags: Vec::new(),
+            tag_overrides: BTreeMap::new(),
         }
     }
 }

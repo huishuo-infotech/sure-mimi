@@ -2197,6 +2197,7 @@ dependencies = [
  "futures-util",
  "reqwest",
  "serde_json",
+ "serde_yaml",
  "suremimi-collector-server",
  "suremimi-core-types",
  "suremimi-driver-modbus",

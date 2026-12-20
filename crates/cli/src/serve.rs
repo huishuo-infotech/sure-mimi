@@ -14,6 +14,7 @@ use crate::driver_runner::spawn_project_drivers;
 use anyhow::{Context, Result};
 use axum::serve::ListenerExt;
 use chrono::Utc;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,23 +25,40 @@ use suremimi_collector_server::{
     build_router, CollectorState, DriverStatus, GanTunnelConfig, MimiStateStore, MqttBridgeConfig,
     MqttPayloadFormat, NodeIdentity, PythonWorkerConfig, DEFAULT_HEARTBEAT_INTERVAL,
 };
-use suremimi_core_types::{DataType, Quality, TagId, TagWrite};
-use suremimi_historian::{
-    CachedHistorySink, HistorianPipeline, HistorianPipelineConfig, HistorySink, InfluxDbConfig,
-    InfluxDbSink, MemorySink, QuestDbConfig, QuestDbSink, QuestDbTransport, SdtConfig,
-    TdengineConfig, TdengineSink, WalConfig,
+use suremimi_core_types::{
+    DataType, HistoryRouteRule, ProjectConfig, Quality, RuntimeConfig, TagId, TagWrite,
+    TdengineSuperTableSpec,
 };
-use suremimi_storage_config::load_from_dir;
-use suremimi_tag_engine::udt::load_project_into_engine;
+use suremimi_historian::{
+    resolve_super_table_specs, CachedHistorySink, HistorianPipeline, HistorianPipelineConfig,
+    HistoryRouter, HistorySink, InfluxDbConfig, InfluxDbSink, MemorySink, QuestDbConfig,
+    QuestDbSink, QuestDbTransport, SdtConfig, TdengineConfig, TdengineSink, WalConfig,
+};
+use suremimi_storage_config::load_from_dir_with_profiles;
+use suremimi_tag_engine::udt::{expand_project_tags, load_project_into_engine};
 use suremimi_tag_engine::{TagEngine, TagRegistration};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tracing::{info, warn};
 
+const ENV_PROFILES: &str = "SUREMIMI_PROFILES";
+const ENV_BIND: &str = "SUREMIMI_BIND";
+const ENV_INSTANCE_ID: &str = "SUREMIMI_INSTANCE_ID";
+const ENV_DISPLAY_NAME: &str = "SUREMIMI_DISPLAY_NAME";
+const ENV_SITE: &str = "SUREMIMI_SITE";
+const ENV_WORKSHOP: &str = "SUREMIMI_WORKSHOP";
+const ENV_WAL_DIR: &str = "SUREMIMI_WAL_DIR";
+const ENV_CORE_URL: &str = "SUREMIMI_CORE_URL";
+const ENV_AUGEN_URL: &str = "SUREMIMI_AUGEN_URL";
 const ENV_GAN_TOKEN: &str = "SUREMIMI_GAN_TOKEN";
+const ENV_GAN_TAG_PREFIX: &str = "SUREMIMI_GAN_TAG_PREFIX";
 const ENV_API_TOKEN: &str = "SUREMIMI_API_TOKEN";
 const ENV_ALLOW_ANONYMOUS_LAN: &str = "SUREMIMI_ALLOW_ANONYMOUS_LAN";
 const ENV_READ_ONLY: &str = "SUREMIMI_READ_ONLY";
+const ENV_PYTHON_BIN: &str = "SUREMIMI_PYTHON_BIN";
+const ENV_DISABLE_PYTHON_WORKER: &str = "SUREMIMI_DISABLE_PYTHON_WORKER";
+const ENV_NO_SIM: &str = "SUREMIMI_NO_SIM";
+const ENV_SIM_INTERVAL_MS: &str = "SUREMIMI_SIM_INTERVAL_MS";
 const ENV_MQTT_URL: &str = "SUREMIMI_MQTT_URL";
 const ENV_MQTT_FORMAT: &str = "SUREMIMI_MQTT_FORMAT";
 const ENV_MQTT_TOPIC_PREFIX: &str = "SUREMIMI_MQTT_TOPIC_PREFIX";
@@ -65,13 +83,16 @@ const ENV_INFLUXDB_TOKEN: &str = "SUREMIMI_INFLUXDB_TOKEN";
 const ENV_INFLUXDB_MEASUREMENT: &str = "SUREMIMI_INFLUXDB_MEASUREMENT";
 
 /// CLI configuration for `suremimi serve`.
-#[derive(Clone, Debug)]
+///
+/// Every optional field falls back in deterministic 4-layer order:
+/// `CLI explicit flag > Environment variable (SUREMIMI_*) > Active Profile(s) YAML > Base runtime.yaml > Built-in default`.
+#[derive(Clone, Debug, Default)]
 pub struct ServeConfig {
-    pub bind: String,
-    pub instance_id: String,
-    pub display_name: String,
-    pub site: String,
-    pub workshop: String,
+    pub bind: Option<String>,
+    pub instance_id: Option<String>,
+    pub display_name: Option<String>,
+    pub site: Option<String>,
+    pub workshop: Option<String>,
     pub core_url: Option<String>,
     pub augen_url: Option<String>,
     pub gan_token: Option<String>,
@@ -84,8 +105,8 @@ pub struct ServeConfig {
     pub mqtt_username: Option<String>,
     pub mqtt_password: Option<String>,
     pub mqtt_qos: Option<u8>,
-    pub sim_interval_ms: u64,
-    pub wal_dir: PathBuf,
+    pub sim_interval_ms: Option<u64>,
+    pub wal_dir: Option<PathBuf>,
     pub historian_sink: Option<String>,
     pub tdengine_url: Option<String>,
     pub tdengine_db: Option<String>,
@@ -101,28 +122,148 @@ pub struct ServeConfig {
     pub influxdb_token: Option<String>,
     pub influxdb_measurement: Option<String>,
     pub config_dir: Option<PathBuf>,
+    pub profiles: Vec<String>,
     pub python_bin: Option<String>,
-    pub disable_python_worker: bool,
-    pub no_sim: bool,
+    pub disable_python_worker: Option<bool>,
+    pub no_sim: Option<bool>,
     pub api_token: Option<String>,
-    pub allow_anonymous_lan: bool,
-    pub read_only: bool,
+    pub allow_anonymous_lan: Option<bool>,
+    pub read_only: Option<bool>,
     pub parent_stdin_watchdog: bool,
 }
 
-fn resolve_bool_flag(cli_flag: bool, env_key: &str) -> bool {
-    if cli_flag {
-        return true;
+/// Resolve active profile names from explicit CLI `--profile` args or `SUREMIMI_PROFILES` env var.
+pub fn resolve_profiles_list(cli_profiles: &[String]) -> Vec<String> {
+    let raw_list: Vec<String> = if !cli_profiles.is_empty() {
+        cli_profiles.to_vec()
+    } else if let Ok(env_val) = std::env::var(ENV_PROFILES) {
+        env_val
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut out = Vec::new();
+    for item in raw_list {
+        for part in item.split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x: &String| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
     }
-    std::env::var(env_key)
-        .ok()
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
+    out
+}
+
+fn parse_env_bool(env_key: &str) -> Option<bool> {
+    std::env::var(env_key).ok().and_then(|v| {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        }
+    })
+}
+
+fn resolve_bool_4(cli: Option<bool>, env_key: &str, yaml: Option<bool>, default: bool) -> bool {
+    cli.or_else(|| parse_env_bool(env_key))
+        .or(yaml)
+        .unwrap_or(default)
+}
+
+fn resolve_opt_3(cli: Option<&str>, env: Option<&str>, yaml: Option<&str>) -> Option<String> {
+    normalize_non_empty(cli)
+        .or_else(|| normalize_non_empty(env))
+        .or_else(|| normalize_non_empty(yaml))
+}
+
+fn resolve_opt_4(cli: Option<&str>, env_key: &str, yaml: Option<&str>) -> Option<String> {
+    let env_val = std::env::var(env_key).ok();
+    resolve_opt_3(cli, env_val.as_deref(), yaml)
+}
+
+fn resolve_str_4(
+    cli: Option<&str>,
+    env_key: &str,
+    yaml: Option<&str>,
+    default_val: &str,
+) -> String {
+    resolve_opt_4(cli, env_key, yaml).unwrap_or_else(|| default_val.to_string())
+}
+
+fn resolve_u64_4(cli: Option<u64>, env_key: &str, yaml: Option<u64>, default: u64) -> u64 {
+    cli.or_else(|| {
+        std::env::var(env_key)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
+    .or(yaml)
+    .unwrap_or(default)
+}
+
+/// Build the compiled [`HistoryRouter`] and resolved [`TdengineSuperTableSpec`] list (with any
+/// `wide` UDT columns auto-derived from `project.udts`) for a project and historian sink.
+pub fn build_history_router_for_project(
+    project: Option<&ProjectConfig>,
+    sink_kind: &str,
+    default_target: &str,
+    site: &str,
+    workshop: &str,
+) -> (Arc<HistoryRouter>, Vec<TdengineSuperTableSpec>) {
+    let mut default_tags = BTreeMap::new();
+    if !site.trim().is_empty() {
+        default_tags.insert("site".to_string(), site.trim().to_string());
+    }
+    if !workshop.trim().is_empty() {
+        default_tags.insert("workshop".to_string(), workshop.trim().to_string());
+    }
+
+    let Some(proj) = project else {
+        return (
+            Arc::new(HistoryRouter::from_expanded_tags(
+                default_target.to_string(),
+                Vec::new(),
+                &[],
+                HashMap::new(),
+                default_tags,
+            )),
+            Vec::new(),
+        );
+    };
+
+    let (resolved_stables, udt_auto_targets) =
+        resolve_super_table_specs(&proj.runtime.historian.tdengine.super_tables, &proj.udts);
+
+    // Sink-specific routing rules take precedence over shared `historian.routing` rules
+    let mut rules: Vec<HistoryRouteRule> = match sink_kind {
+        "tdengine" => proj.runtime.historian.tdengine.routing.clone(),
+        "questdb" => proj.runtime.historian.questdb.routing.clone(),
+        "influxdb" | "influx" | "influxdb2" | "influxdb3" => {
+            proj.runtime.historian.influxdb.routing.clone()
+        }
+        _ => proj.runtime.historian.tdengine.routing.clone(),
+    };
+    rules.extend(proj.runtime.historian.routing.iter().cloned());
+
+    let expanded = expand_project_tags(proj).unwrap_or_default();
+    let auto_map = if sink_kind == "tdengine" || sink_kind == "memory" || sink_kind == "mem" {
+        udt_auto_targets
+    } else {
+        HashMap::new()
+    };
+
+    let router = Arc::new(HistoryRouter::from_expanded_tags(
+        default_target.to_string(),
+        rules,
+        &expanded,
+        auto_map,
+        default_tags,
+    ));
+
+    (router, resolved_stables)
 }
 
 fn validate_bind_security(
@@ -146,17 +287,6 @@ fn normalize_non_empty(value: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-}
-
-fn resolve_gan_token(cli_token: Option<&str>, env_token: Option<&str>) -> Option<String> {
-    normalize_non_empty(cli_token).or_else(|| normalize_non_empty(env_token))
-}
-
-fn resolve_opt_with_env(cli_val: Option<&str>, env_key: &str, default_val: &str) -> String {
-    let env_val = std::env::var(env_key).ok();
-    normalize_non_empty(cli_val)
-        .or_else(|| normalize_non_empty(env_val.as_deref()))
-        .unwrap_or_else(|| default_val.to_string())
 }
 
 fn parse_questdb_transport(raw_url: &str) -> Result<(QuestDbTransport, String)> {
@@ -212,11 +342,17 @@ struct WiredHistorian {
 
 fn start_historian_pipeline(
     cfg: &ServeConfig,
+    yaml_rt: &RuntimeConfig,
+    project: Option<&ProjectConfig>,
+    site: &str,
+    workshop: &str,
+    wal_dir: &PathBuf,
     hist_cfg: HistorianPipelineConfig,
 ) -> Result<WiredHistorian> {
-    let sink_kind = resolve_opt_with_env(
+    let sink_kind = resolve_str_4(
         cfg.historian_sink.as_deref(),
         ENV_HISTORIAN_SINK,
+        yaml_rt.historian.sink.as_deref(),
         "memory",
     )
     .to_ascii_lowercase();
@@ -228,7 +364,7 @@ fn start_historian_pipeline(
             let (pipeline_raw, replayed_wal_points) =
                 HistorianPipeline::start_with_memory_sink_replay(hist_cfg, memory_cache.clone())
                     .with_context(|| {
-                        format!("failed to start HistorianPipeline at {:?}", cfg.wal_dir)
+                        format!("failed to start HistorianPipeline at {:?}", wal_dir)
                     })?;
             Ok(WiredHistorian {
                 pipeline: Arc::new(pipeline_raw),
@@ -240,47 +376,81 @@ fn start_historian_pipeline(
         }
         "tdengine" => {
             let defaults = TdengineConfig::default();
-            let endpoint_url = resolve_opt_with_env(
+            let td_yaml = &yaml_rt.historian.tdengine;
+            let endpoint_url = resolve_str_4(
                 cfg.tdengine_url.as_deref(),
                 ENV_TDENGINE_URL,
+                td_yaml.endpoint_url.as_deref(),
                 &defaults.endpoint_url,
             );
-            let database = resolve_opt_with_env(
+            let database = resolve_str_4(
                 cfg.tdengine_db.as_deref(),
                 ENV_TDENGINE_DB,
+                td_yaml.database.as_deref(),
                 &defaults.database,
             );
-            let super_table = resolve_opt_with_env(
+            let super_table = resolve_str_4(
                 cfg.tdengine_supertable.as_deref(),
                 ENV_TDENGINE_SUPERTABLE,
+                td_yaml.super_table.as_deref(),
                 &defaults.super_table,
             );
-            let username = resolve_opt_with_env(
+            let username = resolve_str_4(
                 cfg.tdengine_user.as_deref(),
                 ENV_TDENGINE_USER,
+                td_yaml.username.as_deref(),
                 &defaults.username,
             );
-            let password = resolve_opt_with_env(
+            let password = resolve_str_4(
                 cfg.tdengine_pass.as_deref(),
                 ENV_TDENGINE_PASS,
+                td_yaml.password.as_deref(),
                 &defaults.password,
             );
-            let target_display = format!("{}/{}", endpoint_url.trim_end_matches('/'), database);
+            let timeout_ms = td_yaml.timeout_ms.unwrap_or(defaults.timeout_ms);
+            let auto_create_schema = td_yaml
+                .auto_create_schema
+                .unwrap_or(defaults.auto_create_schema);
+
+            let (router, resolved_stables) = build_history_router_for_project(
+                project,
+                "tdengine",
+                &super_table,
+                site,
+                workshop,
+            );
+
+            let target_display = if resolved_stables.is_empty() {
+                format!("{}/{}", endpoint_url.trim_end_matches('/'), database)
+            } else {
+                format!(
+                    "{}/{} ({} super-tables)",
+                    endpoint_url.trim_end_matches('/'),
+                    database,
+                    resolved_stables.len()
+                )
+            };
+
             let td_sink = TdengineSink::new(TdengineConfig {
                 endpoint_url,
                 database,
                 super_table,
                 username,
                 password,
-                ..defaults
+                timeout_ms,
+                auto_create_schema,
+                super_tables: resolved_stables,
+                routing: td_yaml.routing.clone(),
             })
-            .context("failed to initialize TDengine historian sink")?;
+            .context("failed to initialize TDengine historian sink")?
+            .with_router(router);
+
             let primary: Arc<dyn HistorySink> = Arc::new(td_sink);
             let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
             let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
                 format!(
                     "failed to start TDengine HistorianPipeline at {:?}",
-                    cfg.wal_dir
+                    wal_dir
                 )
             })?;
             Ok(WiredHistorian {
@@ -293,34 +463,49 @@ fn start_historian_pipeline(
         }
         "questdb" => {
             let defaults = QuestDbConfig::default();
-            let raw_url = resolve_opt_with_env(
+            let qdb_yaml = &yaml_rt.historian.questdb;
+            let raw_url = resolve_str_4(
                 cfg.questdb_url.as_deref(),
                 ENV_QUESTDB_URL,
+                qdb_yaml.url.as_deref(),
                 "http://127.0.0.1:9000/write",
             );
-            let env_qdb_token = std::env::var(ENV_QUESTDB_TOKEN).ok();
-            let qdb_token = resolve_gan_token(cfg.questdb_token.as_deref(), env_qdb_token.as_deref());
-            let measurement = resolve_opt_with_env(
+            let qdb_token = resolve_opt_4(
+                cfg.questdb_token.as_deref(),
+                ENV_QUESTDB_TOKEN,
+                qdb_yaml.token.as_deref(),
+            );
+            let measurement = resolve_str_4(
                 cfg.questdb_measurement.as_deref(),
                 ENV_QUESTDB_MEASUREMENT,
+                qdb_yaml.measurement.as_deref(),
                 &defaults.measurement,
             );
+            let timeout_ms = qdb_yaml.timeout_ms.unwrap_or(defaults.timeout_ms);
             let (mut transport, target_display) = parse_questdb_transport(&raw_url)?;
             if let QuestDbTransport::Http { auth_token, .. } = &mut transport {
                 *auth_token = qdb_token;
             }
+            let (router, _) = build_history_router_for_project(
+                project,
+                "questdb",
+                &measurement,
+                site,
+                workshop,
+            );
             let qdb_sink = QuestDbSink::new(QuestDbConfig {
                 transport,
                 measurement,
-                ..defaults
+                timeout_ms,
             })
-            .context("failed to initialize QuestDB historian sink")?;
+            .context("failed to initialize QuestDB historian sink")?
+            .with_router(router);
             let primary: Arc<dyn HistorySink> = Arc::new(qdb_sink);
             let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
             let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
                 format!(
                     "failed to start QuestDB HistorianPipeline at {:?}",
-                    cfg.wal_dir
+                    wal_dir
                 )
             })?;
             Ok(WiredHistorian {
@@ -333,28 +518,43 @@ fn start_historian_pipeline(
         }
         "influxdb" | "influx" | "influxdb2" | "influxdb3" => {
             let defaults = InfluxDbConfig::default();
-            let endpoint_url = resolve_opt_with_env(
+            let in_yaml = &yaml_rt.historian.influxdb;
+            let endpoint_url = resolve_str_4(
                 cfg.influxdb_url.as_deref(),
                 ENV_INFLUXDB_URL,
+                in_yaml.url.as_deref(),
                 &defaults.endpoint_url,
             );
-            let org = resolve_opt_with_env(
+            let org = resolve_str_4(
                 cfg.influxdb_org.as_deref(),
                 ENV_INFLUXDB_ORG,
+                in_yaml.org.as_deref(),
                 &defaults.org,
             );
-            let bucket = resolve_opt_with_env(
+            let bucket = resolve_str_4(
                 cfg.influxdb_bucket.as_deref(),
                 ENV_INFLUXDB_BUCKET,
+                in_yaml.bucket.as_deref(),
                 &defaults.bucket,
             );
-            let env_influx_tok = std::env::var(ENV_INFLUXDB_TOKEN).ok();
-            let token =
-                resolve_gan_token(cfg.influxdb_token.as_deref(), env_influx_tok.as_deref());
-            let measurement = resolve_opt_with_env(
+            let token = resolve_opt_4(
+                cfg.influxdb_token.as_deref(),
+                ENV_INFLUXDB_TOKEN,
+                in_yaml.token.as_deref(),
+            );
+            let measurement = resolve_str_4(
                 cfg.influxdb_measurement.as_deref(),
                 ENV_INFLUXDB_MEASUREMENT,
+                in_yaml.measurement.as_deref(),
                 &defaults.measurement,
+            );
+            let timeout_ms = in_yaml.timeout_ms.unwrap_or(defaults.timeout_ms);
+            let (router, _) = build_history_router_for_project(
+                project,
+                "influxdb",
+                &measurement,
+                site,
+                workshop,
             );
             let target_display = format!(
                 "{} (org={}, bucket={})",
@@ -368,15 +568,16 @@ fn start_historian_pipeline(
                 bucket,
                 token,
                 measurement,
-                ..defaults
+                timeout_ms,
             })
-            .context("failed to initialize InfluxDB historian sink")?;
+            .context("failed to initialize InfluxDB historian sink")?
+            .with_router(router);
             let primary: Arc<dyn HistorySink> = Arc::new(influx_sink);
             let cached_sink = Arc::new(CachedHistorySink::new(primary, memory_cache.clone()));
             let pipeline_raw = HistorianPipeline::start(hist_cfg, cached_sink).with_context(|| {
                 format!(
                     "failed to start InfluxDB HistorianPipeline at {:?}",
-                    cfg.wal_dir
+                    wal_dir
                 )
             })?;
             Ok(WiredHistorian {
@@ -962,35 +1163,140 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         spawn_parent_stdin_watchdog(Arc::clone(&watchdog_notify), Arc::clone(&watchdog_triggered));
     }
 
-    let bind_addr: SocketAddr = cfg
-        .bind
-        .parse()
-        .with_context(|| format!("invalid --bind address `{}`", cfg.bind))?;
+    // 0. Load optional declarative YAML project + active profile overlays FIRST so runtime.yaml
+    //    and profiles/<name>.yaml can provide bind/security/node/historian/mqtt/upstream defaults.
+    let active_profiles = resolve_profiles_list(&cfg.profiles);
+    let loaded_project = if let Some(dir) = &cfg.config_dir {
+        let project = load_from_dir_with_profiles(dir, &active_profiles).with_context(|| {
+            format!(
+                "failed to load YAML project from {} (profiles: {:?})",
+                dir.display(),
+                active_profiles
+            )
+        })?;
+        Some(project)
+    } else {
+        None
+    };
+    let default_rt = RuntimeConfig::default();
+    let yaml_rt = loaded_project
+        .as_ref()
+        .map(|p| &p.runtime)
+        .unwrap_or(&default_rt);
 
-    let env_api_token = std::env::var(ENV_API_TOKEN).ok();
-    let api_token = resolve_gan_token(cfg.api_token.as_deref(), env_api_token.as_deref());
-    let allow_anonymous_lan = resolve_bool_flag(cfg.allow_anonymous_lan, ENV_ALLOW_ANONYMOUS_LAN);
-    let read_only = resolve_bool_flag(cfg.read_only, ENV_READ_ONLY);
+    // Resolve all runtime parameters via 4-layer precedence: CLI > ENV > YAML/Profile > Default
+    let bind_str = resolve_str_4(
+        cfg.bind.as_deref(),
+        ENV_BIND,
+        yaml_rt.server.bind.as_deref(),
+        "127.0.0.1:8091",
+    );
+    let bind_addr: SocketAddr = bind_str
+        .parse()
+        .with_context(|| format!("invalid bind address `{bind_str}`"))?;
+
+    let instance_id = resolve_str_4(
+        cfg.instance_id.as_deref(),
+        ENV_INSTANCE_ID,
+        yaml_rt.node.instance_id.as_deref(),
+        "mimi-edge-01",
+    );
+    let display_name = resolve_str_4(
+        cfg.display_name.as_deref(),
+        ENV_DISPLAY_NAME,
+        yaml_rt.node.display_name.as_deref(),
+        "SureMimi 边缘数采节点",
+    );
+    let site = resolve_str_4(
+        cfg.site.as_deref(),
+        ENV_SITE,
+        yaml_rt.node.site.as_deref(),
+        "Plant-A",
+    );
+    let workshop = resolve_str_4(
+        cfg.workshop.as_deref(),
+        ENV_WORKSHOP,
+        yaml_rt.node.workshop.as_deref(),
+        "General",
+    );
+    let wal_dir: PathBuf = cfg
+        .wal_dir
+        .clone()
+        .or_else(|| {
+            std::env::var(ENV_WAL_DIR)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| {
+            yaml_rt
+                .historian
+                .wal_dir
+                .as_deref()
+                .or(yaml_rt.server.wal_dir.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("./.suremimi-wal"));
+
+    let sim_interval_ms = resolve_u64_4(
+        cfg.sim_interval_ms,
+        ENV_SIM_INTERVAL_MS,
+        yaml_rt.server.sim_interval_ms,
+        250,
+    );
+    let no_sim = resolve_bool_4(cfg.no_sim, ENV_NO_SIM, yaml_rt.server.no_sim, false);
+    let disable_python_worker = resolve_bool_4(
+        cfg.disable_python_worker,
+        ENV_DISABLE_PYTHON_WORKER,
+        yaml_rt.server.disable_python_worker,
+        false,
+    );
+    let python_bin = resolve_opt_4(
+        cfg.python_bin.as_deref(),
+        ENV_PYTHON_BIN,
+        yaml_rt.server.python_bin.as_deref(),
+    );
+
+    let api_token = resolve_opt_4(
+        cfg.api_token.as_deref(),
+        ENV_API_TOKEN,
+        yaml_rt.server.api_token.as_deref(),
+    );
+    let allow_anonymous_lan = resolve_bool_4(
+        cfg.allow_anonymous_lan,
+        ENV_ALLOW_ANONYMOUS_LAN,
+        yaml_rt.server.allow_anonymous_lan,
+        false,
+    );
+    let read_only = resolve_bool_4(
+        cfg.read_only,
+        ENV_READ_ONLY,
+        yaml_rt.server.read_only,
+        false,
+    );
     validate_bind_security(bind_addr, api_token.as_deref(), allow_anonymous_lan)?;
 
     // 1. TagEngine + either YAML project (--config-dir), empty (--no-sim), or built-in workshop simulator
     let tag_engine = Arc::new(TagEngine::with_capacity(256, 48));
-    let mut loaded_project = None;
     let mut workshop_tags_opt = None;
-    let (baseline_driver_count, mode_summary) = if let Some(dir) = &cfg.config_dir {
-        let project = load_from_dir(dir)
-            .with_context(|| format!("failed to load YAML project from {}", dir.display()))?;
-        let ids = load_project_into_engine(&project, &tag_engine)?;
+    let (baseline_driver_count, mode_summary) = if let Some(project) = &loaded_project {
+        let ids = load_project_into_engine(project, &tag_engine)?;
         let enabled_devices = project.devices.iter().filter(|d| d.enabled).count();
+        let profile_note = if project.active_profiles.is_empty() {
+            String::new()
+        } else {
+            format!(", profiles: {}", project.active_profiles.join(","))
+        };
         let summary = format!(
-            "YAML project `{}` ({} enabled devices, {} tags)",
+            "YAML project `{}` ({} enabled devices, {} tags{})",
             project.name,
             enabled_devices,
-            ids.len()
+            ids.len(),
+            profile_note
         );
-        loaded_project = Some(project);
         (enabled_devices, summary)
-    } else if cfg.no_sim {
+    } else if no_sim {
         (
             0,
             "empty TagEngine (--no-sim; dynamic drivers / memory tags / scripts only)".to_string(),
@@ -1000,26 +1306,48 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         let summary = format!(
             "built-in workshop simulator ({} tags, {}ms tick)",
             tag_engine.tag_count(),
-            cfg.sim_interval_ms.max(20)
+            sim_interval_ms.max(20)
         );
         workshop_tags_opt = Some(workshop_tags);
         (1, summary)
     };
 
-    // 2. HistorianPipeline (SDT + segmented CRC32 Disk WAL + configured sink: memory | tdengine | questdb)
-    let mut hist_cfg = HistorianPipelineConfig::new(WalConfig::new(cfg.wal_dir.clone()));
-    hist_cfg.enable_sdt = true;
+    // 2. HistorianPipeline (SDT + segmented CRC32 Disk WAL + pluggable multi-supertable sink)
+    let mut hist_cfg = HistorianPipelineConfig::new(WalConfig::new(wal_dir.clone()));
+    hist_cfg.enable_sdt = yaml_rt.historian.enable_sdt.unwrap_or(true);
     hist_cfg.default_sdt = SdtConfig {
-        comp_dev: 0.15,
-        comp_max_interval_ns: 10_000_000_000,
+        comp_dev: yaml_rt.historian.sdt_deviation.unwrap_or(0.15),
+        comp_max_interval_ns: yaml_rt
+            .historian
+            .sdt_max_interval_ms
+            .unwrap_or(10_000)
+            .saturating_mul(1_000_000)
+            .min(i64::MAX as u64) as i64,
         comp_min_interval_ns: 0,
     };
-    hist_cfg.flush_interval_ms = 200;
-    let wired_hist = start_historian_pipeline(&cfg, hist_cfg)?;
+    if let Some(bs) = yaml_rt.historian.flush_batch_size {
+        hist_cfg.flush_batch_size = bs.max(1);
+    }
+    hist_cfg.flush_interval_ms = yaml_rt.historian.flush_interval_ms.unwrap_or(200);
+    let wired_hist = start_historian_pipeline(
+        &cfg,
+        yaml_rt,
+        loaded_project.as_ref(),
+        &site,
+        &workshop,
+        &wal_dir,
+        hist_cfg,
+    )?;
     let replayed_wal_points = wired_hist.replayed_wal_points;
     let historian_sink_summary = match &wired_hist.sink_target {
-        Some(target) => format!("{} ({target}; local memory query cache active)", wired_hist.sink_name),
-        None => format!("{} (bounded per-tag in-memory ring)", wired_hist.sink_name),
+        Some(target) => format!(
+            "{} ({target}; local memory query cache active)",
+            wired_hist.sink_name
+        ),
+        None => format!(
+            "{} (bounded per-tag in-memory ring)",
+            wired_hist.sink_name
+        ),
     };
 
     // 3. Bind TCP listener first so NodeIdentity reports the true bound address (even with port 0)
@@ -1028,20 +1356,24 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         .with_context(|| format!("failed to bind TCP listener on {bind_addr}"))?;
     let actual_addr = listener.local_addr()?;
 
-    let core_url = normalize_non_empty(cfg.core_url.as_deref());
+    let core_url = resolve_opt_4(
+        cfg.core_url.as_deref(),
+        ENV_CORE_URL,
+        yaml_rt.upstream.core_url.as_deref(),
+    );
 
     let identity = NodeIdentity {
-        instance_id: cfg.instance_id.clone(),
-        display_name: cfg.display_name.clone(),
+        instance_id: instance_id.clone(),
+        display_name: display_name.clone(),
         role: "SURE_MIMI".to_string(),
-        site: cfg.site.clone(),
-        workshop: cfg.workshop.clone(),
+        site: site.clone(),
+        workshop: workshop.clone(),
         bind_addr: actual_addr.to_string(),
         core_url: core_url.clone(),
     };
 
     // 4. Wire CollectorState + Atomic State Store (`mimi-state.json`) + Restore Persisted State
-    let state_path = cfg.wal_dir.join("mimi-state.json");
+    let state_path = wal_dir.join("mimi-state.json");
     let state_store = Arc::new(MimiStateStore::new(state_path.clone()));
     let state = CollectorState::new(tag_engine.clone())
         .with_identity(identity)
@@ -1090,7 +1422,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
             tag_engine.clone(),
             workshop_tags,
             state.clone(),
-            cfg.sim_interval_ms,
+            sim_interval_ms,
         ));
     }
     state.start_dynamic_drivers();
@@ -1101,10 +1433,21 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     });
 
     // 8. Optional GAN-style edge-initiated full-duplex outgoing WS tunnel to SureAugen
-    let augen_url = normalize_non_empty(cfg.augen_url.as_deref());
-    let env_gan_token = std::env::var(ENV_GAN_TOKEN).ok();
-    let gan_token = resolve_gan_token(cfg.gan_token.as_deref(), env_gan_token.as_deref());
-    let gan_tag_prefix = normalize_non_empty(cfg.gan_tag_prefix.as_deref());
+    let augen_url = resolve_opt_4(
+        cfg.augen_url.as_deref(),
+        ENV_AUGEN_URL,
+        yaml_rt.upstream.augen_url.as_deref(),
+    );
+    let gan_token = resolve_opt_4(
+        cfg.gan_token.as_deref(),
+        ENV_GAN_TOKEN,
+        yaml_rt.upstream.gan_token.as_deref(),
+    );
+    let gan_tag_prefix = resolve_opt_4(
+        cfg.gan_tag_prefix.as_deref(),
+        ENV_GAN_TAG_PREFIX,
+        yaml_rt.upstream.gan_tag_prefix.as_deref(),
+    );
 
     let gan_handle = augen_url.as_ref().map(|url| {
         let mut gan_cfg = GanTunnelConfig::new(url.clone());
@@ -1114,16 +1457,19 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     });
 
     // 8b. Optional Northbound MQTT 3.1.1 / Eclipse Sparkplug B v1.0 Publisher
-    let env_mqtt_url = std::env::var(ENV_MQTT_URL).ok();
-    let mqtt_url = resolve_gan_token(cfg.mqtt_url.as_deref(), env_mqtt_url.as_deref());
+    let mqtt_url = resolve_opt_4(
+        cfg.mqtt_url.as_deref(),
+        ENV_MQTT_URL,
+        yaml_rt.mqtt.url.as_deref(),
+    );
     let mqtt_handle = if let Some(broker_url) = mqtt_url {
-        let fmt_str = resolve_opt_with_env(cfg.mqtt_format.as_deref(), ENV_MQTT_FORMAT, "json");
+        let fmt_str = resolve_str_4(
+            cfg.mqtt_format.as_deref(),
+            ENV_MQTT_FORMAT,
+            yaml_rt.mqtt.format.as_deref(),
+            "json",
+        );
         let format = MqttPayloadFormat::parse(&fmt_str).map_err(|e| anyhow::anyhow!(e))?;
-        let env_user = std::env::var(ENV_MQTT_USERNAME).ok();
-        let env_pass = std::env::var(ENV_MQTT_PASSWORD).ok();
-        let env_prefix = std::env::var(ENV_MQTT_TOPIC_PREFIX).ok();
-        let env_group = std::env::var(ENV_MQTT_GROUP_ID).ok();
-        let env_node = std::env::var(ENV_MQTT_NODE_ID).ok();
         let qos = cfg
             .mqtt_qos
             .or_else(|| {
@@ -1131,21 +1477,40 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
                     .ok()
                     .and_then(|v| v.trim().parse::<u8>().ok())
             })
+            .or(yaml_rt.mqtt.qos)
             .unwrap_or(0)
             .min(1);
 
         let mut mqtt_cfg = MqttBridgeConfig::new(broker_url);
         mqtt_cfg.format = format;
-        mqtt_cfg.username = resolve_gan_token(cfg.mqtt_username.as_deref(), env_user.as_deref());
-        mqtt_cfg.password = resolve_gan_token(cfg.mqtt_password.as_deref(), env_pass.as_deref());
-        mqtt_cfg.topic_prefix =
-            resolve_gan_token(cfg.mqtt_topic_prefix.as_deref(), env_prefix.as_deref())
-                .unwrap_or_default();
-        mqtt_cfg.group_id =
-            resolve_gan_token(cfg.mqtt_group_id.as_deref(), env_group.as_deref())
-                .unwrap_or_default();
-        mqtt_cfg.edge_node_id =
-            resolve_gan_token(cfg.mqtt_node_id.as_deref(), env_node.as_deref()).unwrap_or_default();
+        mqtt_cfg.username = resolve_opt_4(
+            cfg.mqtt_username.as_deref(),
+            ENV_MQTT_USERNAME,
+            yaml_rt.mqtt.username.as_deref(),
+        );
+        mqtt_cfg.password = resolve_opt_4(
+            cfg.mqtt_password.as_deref(),
+            ENV_MQTT_PASSWORD,
+            yaml_rt.mqtt.password.as_deref(),
+        );
+        mqtt_cfg.topic_prefix = resolve_opt_4(
+            cfg.mqtt_topic_prefix.as_deref(),
+            ENV_MQTT_TOPIC_PREFIX,
+            yaml_rt.mqtt.topic_prefix.as_deref(),
+        )
+        .unwrap_or_default();
+        mqtt_cfg.group_id = resolve_opt_4(
+            cfg.mqtt_group_id.as_deref(),
+            ENV_MQTT_GROUP_ID,
+            yaml_rt.mqtt.group_id.as_deref(),
+        )
+        .unwrap_or_default();
+        mqtt_cfg.edge_node_id = resolve_opt_4(
+            cfg.mqtt_node_id.as_deref(),
+            ENV_MQTT_NODE_ID,
+            yaml_rt.mqtt.node_id.as_deref(),
+        )
+        .unwrap_or_default();
         mqtt_cfg.qos = qos;
 
         Some(state.spawn_mqtt_bridge(mqtt_cfg))
@@ -1169,8 +1534,8 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     state.start_python_worker(
         worker_http_url,
         PythonWorkerConfig {
-            python_bin: cfg.python_bin.clone(),
-            disabled: cfg.disable_python_worker,
+            python_bin,
+            disabled: disable_python_worker,
             sdk_dir: None,
         },
     );
@@ -1185,7 +1550,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     println!("==================================================================");
     println!(
         "  Node Identity   : {} ({})  [{} / {}]",
-        cfg.instance_id, cfg.display_name, cfg.site, cfg.workshop
+        instance_id, display_name, site, workshop
     );
     let security_summary = match (api_token.is_some(), bind_addr.ip().is_loopback(), read_only) {
         (true, _, true) => "API token enforced (Bearer / X-API-Key) + READ-ONLY (PLC writes blocked)",
@@ -1235,7 +1600,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     println!("  Historian Sink  : {historian_sink_summary}");
     println!(
         "  Disk WAL Path   : {} (replayed {} points)",
-        cfg.wal_dir.display(),
+        wal_dir.display(),
         replayed_wal_points
     );
     println!(
@@ -1349,66 +1714,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolve_gan_token_prefers_cli_and_falls_back_to_env() {
+    fn resolve_precedence_prefers_cli_then_env_then_yaml() {
         assert_eq!(
-            resolve_gan_token(Some("  cli-secret  "), Some("env-secret")),
+            resolve_opt_3(Some("  cli-secret  "), Some("env-secret"), Some("yaml-secret")),
             Some("cli-secret".to_string())
         );
         assert_eq!(
-            resolve_gan_token(Some("   "), Some("  env-secret  ")),
+            resolve_opt_3(Some("   "), Some("  env-secret  "), Some("yaml-secret")),
             Some("env-secret".to_string())
         );
         assert_eq!(
-            resolve_gan_token(None, Some("env-test-secret")),
-            Some("env-test-secret".to_string())
+            resolve_opt_3(None, Some("   "), Some("  yaml-secret ")),
+            Some("yaml-secret".to_string())
         );
-        assert_eq!(resolve_gan_token(None, Some("   ")), None);
-        assert_eq!(resolve_gan_token(None, None), None);
+        assert_eq!(resolve_opt_3(None, Some("   "), Some("  ")), None);
+        assert_eq!(resolve_opt_3(None, None, None), None);
     }
 
     fn base_serve_config(wal_dir: PathBuf) -> ServeConfig {
         ServeConfig {
-            bind: "127.0.0.1:0".to_string(),
-            instance_id: "test-mimi".to_string(),
-            display_name: "Test Mimi".to_string(),
-            site: "Plant-A".to_string(),
-            workshop: "General".to_string(),
-            core_url: None,
-            augen_url: None,
-            gan_token: None,
-            gan_tag_prefix: None,
-            mqtt_url: None,
-            mqtt_format: None,
-            mqtt_topic_prefix: None,
-            mqtt_group_id: None,
-            mqtt_node_id: None,
-            mqtt_username: None,
-            mqtt_password: None,
-            mqtt_qos: None,
-            sim_interval_ms: 250,
-            wal_dir,
-            historian_sink: None,
-            tdengine_url: None,
-            tdengine_db: None,
-            tdengine_supertable: None,
-            tdengine_user: None,
-            tdengine_pass: None,
-            questdb_url: None,
-            questdb_token: None,
-            questdb_measurement: None,
-            influxdb_url: None,
-            influxdb_org: None,
-            influxdb_bucket: None,
-            influxdb_token: None,
-            influxdb_measurement: None,
-            config_dir: None,
-            python_bin: None,
-            disable_python_worker: true,
-            no_sim: true,
-            api_token: None,
-            allow_anonymous_lan: false,
-            read_only: false,
-            parent_stdin_watchdog: false,
+            bind: Some("127.0.0.1:0".to_string()),
+            instance_id: Some("test-mimi".to_string()),
+            display_name: Some("Test Mimi".to_string()),
+            site: Some("Plant-A".to_string()),
+            workshop: Some("General".to_string()),
+            sim_interval_ms: Some(250),
+            wal_dir: Some(wal_dir),
+            disable_python_worker: Some(true),
+            no_sim: Some(true),
+            allow_anonymous_lan: Some(false),
+            read_only: Some(false),
+            ..ServeConfig::default()
         }
     }
 
@@ -1536,7 +1872,16 @@ mod tests {
         let mut hcfg = HistorianPipelineConfig::new(WalConfig::new(td_dir.clone()));
         hcfg.enable_sdt = false;
         hcfg.flush_interval_ms = 20;
-        let wired_td = start_historian_pipeline(&td_cfg, hcfg).unwrap();
+        let wired_td = start_historian_pipeline(
+            &td_cfg,
+            &RuntimeConfig::default(),
+            None,
+            "Plant-A",
+            "General",
+            &td_dir,
+            hcfg,
+        )
+        .unwrap();
         assert_eq!(wired_td.sink_name, "tdengine");
         assert_eq!(
             wired_td.sink_target.as_deref(),
@@ -1578,7 +1923,16 @@ mod tests {
         let mut hcfg2 = HistorianPipelineConfig::new(WalConfig::new(qdb_dir.clone()));
         hcfg2.enable_sdt = false;
         hcfg2.flush_interval_ms = 20;
-        let wired_qdb = start_historian_pipeline(&qdb_cfg, hcfg2).unwrap();
+        let wired_qdb = start_historian_pipeline(
+            &qdb_cfg,
+            &RuntimeConfig::default(),
+            None,
+            "Plant-A",
+            "General",
+            &qdb_dir,
+            hcfg2,
+        )
+        .unwrap();
         assert_eq!(wired_qdb.sink_name, "questdb");
         assert_eq!(
             wired_qdb.sink_target.as_deref(),
@@ -1622,7 +1976,16 @@ mod tests {
         let mut hcfg3 = HistorianPipelineConfig::new(WalConfig::new(influx_dir.clone()));
         hcfg3.enable_sdt = false;
         hcfg3.flush_interval_ms = 20;
-        let wired_influx = start_historian_pipeline(&influx_cfg, hcfg3).unwrap();
+        let wired_influx = start_historian_pipeline(
+            &influx_cfg,
+            &RuntimeConfig::default(),
+            None,
+            "Plant-A",
+            "General",
+            &influx_dir,
+            hcfg3,
+        )
+        .unwrap();
         assert_eq!(wired_influx.sink_name, "influxdb");
         wired_influx
             .pipeline
@@ -1678,6 +2041,11 @@ mod tests {
         bad_cfg.historian_sink = Some("unsupported_db".to_string());
         assert!(start_historian_pipeline(
             &bad_cfg,
+            &RuntimeConfig::default(),
+            None,
+            "Plant-A",
+            "General",
+            &td_dir,
             HistorianPipelineConfig::new(WalConfig::new(td_dir.clone()))
         )
         .is_err());
@@ -1689,5 +2057,134 @@ mod tests {
         let _ = std::fs::remove_dir_all(&td_dir);
         let _ = std::fs::remove_dir_all(&qdb_dir);
         let _ = std::fs::remove_dir_all(&influx_dir);
+    }
+
+    #[tokio::test]
+    async fn yaml_runtime_profile_and_multi_supertable_tdengine_end_to_end() {
+        use axum::extract::Path as AxumPath;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::Mutex;
+        use suremimi_core_types::TagValue;
+        use suremimi_historian::HistoryPoint;
+        use suremimi_storage_config::write_starter_project;
+
+        let captured = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let cap_root = Arc::clone(&captured);
+        let cap_db = Arc::clone(&captured);
+        let mock_app = Router::new()
+            .route(
+                "/rest/sql",
+                post(move |body: String| {
+                    let cap = Arc::clone(&cap_root);
+                    async move {
+                        cap.lock().unwrap().push(("__root__".into(), body));
+                        r#"{"code":0}"#
+                    }
+                }),
+            )
+            .route(
+                "/rest/sql/{db}",
+                post(move |AxumPath(db): AxumPath<String>, body: String| {
+                    let cap = Arc::clone(&cap_db);
+                    async move {
+                        cap.lock().unwrap().push((db, body));
+                        r#"{"code":0}"#
+                    }
+                }),
+            );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let proj_dir = std::env::temp_dir().join(format!(
+            "suremimi-yaml-multist-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        write_starter_project(&proj_dir).unwrap();
+        let project = load_from_dir_with_profiles(&proj_dir, &["prod".to_string()]).unwrap();
+        assert_eq!(project.runtime.historian.sink.as_deref(), Some("tdengine"));
+
+        // CLI tdengine_url overrides YAML endpoint_url (4-layer precedence: CLI > YAML)
+        let wal_dir = proj_dir.join(".wal");
+        let mut cfg = base_serve_config(wal_dir.clone());
+        cfg.historian_sink = None; // comes from profiles/prod.yaml!
+        cfg.tdengine_url = Some(format!("http://{addr}")); // CLI overrides YAML!
+
+        let mut hcfg = HistorianPipelineConfig::new(WalConfig::new(wal_dir.clone()));
+        hcfg.enable_sdt = false;
+        hcfg.flush_interval_ms = 20;
+
+        let wired = start_historian_pipeline(
+            &cfg,
+            &project.runtime,
+            Some(&project),
+            "Plant-A",
+            "WeldShop",
+            &wal_dir,
+            hcfg,
+        )
+        .unwrap();
+        assert_eq!(wired.sink_name, "tdengine");
+        assert!(wired
+            .sink_target
+            .as_deref()
+            .unwrap()
+            .contains("3 super-tables"));
+
+        // Ingest both a standalone analog tag (suremimi.st_analog) and a UDT wide robot entity (suremimi_weld.st_weld_robot)
+        wired
+            .pipeline
+            .ingest_batch(&[
+                HistoryPoint::new(
+                    TagId::new(1),
+                    "Plant/Energy/MainIncomer/PowerKW",
+                    TagValue::F64(512.4),
+                    1_700_000_010_100_000_000,
+                    Quality::GOOD,
+                ),
+                HistoryPoint::new(
+                    TagId::new(2),
+                    "Plant/Weld/Line01/St01/Rob01/Current",
+                    TagValue::F64(14.8),
+                    1_700_000_010_200_000_000,
+                    Quality::GOOD,
+                ),
+                HistoryPoint::new(
+                    TagId::new(3),
+                    "Plant/Weld/Line01/St01/Rob01/CycleDone",
+                    TagValue::Bool(true),
+                    1_700_000_010_500_000_000,
+                    Quality::GOOD,
+                ),
+            ])
+            .unwrap();
+        wired
+            .pipeline
+            .wait_until_drained(Duration::from_secs(3))
+            .await
+            .unwrap();
+
+        let reqs = captured.lock().unwrap().clone();
+        // 1. Default DB `suremimi` received narrow `st_analog`
+        assert!(reqs
+            .iter()
+            .any(|(db, sql)| db == "suremimi" && sql.contains("CREATE STABLE IF NOT EXISTS `st_analog`")));
+        assert!(reqs
+            .iter()
+            .any(|(db, sql)| db == "suremimi" && sql.contains("USING `st_analog`")));
+        // 2. Separate DB `suremimi_weld` received auto-derived wide UDT table `st_weld_robot`
+        assert!(reqs
+            .iter()
+            .any(|(db, sql)| db == "suremimi_weld" && sql.contains("CREATE STABLE IF NOT EXISTS `st_weld_robot`") && sql.contains("`current` DOUBLE") && sql.contains("`cycledone` BOOL")));
+        assert!(reqs
+            .iter()
+            .any(|(db, sql)| db == "suremimi_weld" && sql.contains("USING `st_weld_robot` TAGS ('Plant/Weld/Line01/St01/Rob01', 'WeldShop', 'PLC_WELD_L1') VALUES (1700000010000, 14.8, NULL, true, NULL)")));
+
+        drop(wired);
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&proj_dir);
     }
 }

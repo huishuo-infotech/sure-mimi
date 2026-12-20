@@ -1,0 +1,89 @@
+# Declarative SureMimi runtime configuration (all external CLI/env parameters live here).
+# Supports `${VAR}`, `${VAR:-default}`, `${VAR:?error}`, and `$$` (literal `$`).
+# Layer environment/line overrides via `--profile dev`, `--profile prod`, or `--profile prod,line-b`.
+
+node:
+  instance_id: "mimi-starter-01"
+  display_name: "SureMimi Starter Automotive Edge Collector"
+  site: "Plant-A"
+  workshop: "PaintAndWeld"
+
+server:
+  bind: "127.0.0.1:8091"
+  wal_dir: "./.suremimi-wal"
+  read_only: false
+  disable_python_worker: false
+
+historian:
+  sink: "memory"
+  enable_sdt: true
+  sdt_deviation: 0.15
+  sdt_max_interval_ms: 10000
+  flush_batch_size: 500
+  flush_interval_ms: 200
+  # Shared cross-sink routing rules (TDengine super-table / QuestDB & InfluxDB measurement)
+  routing:
+    - match_path: "Plant/Energy/**"
+      match_data_type: ["f32", "f64", "i32", "i64"]
+      target: "st_energy"
+      extra_tags:
+        domain: "energy"
+    - match_data_type: ["bool"]
+      target: "st_discrete"
+    - match_data_type: ["str"]
+      target: "st_string"
+  tdengine:
+    endpoint_url: "${SUREMIMI_TDENGINE_URL:-http://127.0.0.1:6041}"
+    database: "suremimi"
+    default_super_table: "st_analog"
+    username: "${SUREMIMI_TDENGINE_USER:-root}"
+    password: "${SUREMIMI_TDENGINE_PASS:-taosdata}"
+    auto_create_schema: true
+    super_tables:
+      # 1. Narrow specialized numeric super-table (omits NCHAR(1024) overhead)
+      - name: "st_analog"
+        mode: "narrow"
+        schema: "numeric"
+        extra_tags: ["workshop", "device", "unit"]
+      # 2. Narrow specialized boolean super-table (interlocks / discrete states)
+      - name: "st_discrete"
+        mode: "narrow"
+        schema: "bool"
+        extra_tags: ["workshop", "device"]
+      # 3. Narrow specialized string super-table (RFID / VIN / JSON events)
+      - name: "st_string"
+        mode: "narrow"
+        schema: "string"
+        extra_tags: ["workshop", "device"]
+      # 4. Separate-database energy super-table (allows independent KEEP / DURATION retention)
+      - name: "st_energy"
+        database: "suremimi_energy"
+        mode: "narrow"
+        schema: "numeric"
+        extra_tags: ["workshop", "device", "unit", "domain"]
+      # 5. Wide multi-column UDT super-table (auto-derives columns from OvenZone UDT!)
+      - name: "st_oven_zone"
+        database: "suremimi_process"
+        mode: "wide"
+        udt_name: "OvenZone"
+        align_window_ms: 1000
+        carry_forward: true
+        extra_tags: ["workshop", "device", "zone"]
+      # 6. Wide multi-column UDT super-table (auto-derives columns from WeldRobot UDT!)
+      - name: "st_weld_robot"
+        database: "suremimi_weld"
+        mode: "wide"
+        udt_name: "WeldRobot"
+        align_window_ms: 1000
+        carry_forward: true
+        extra_tags: ["workshop", "device", "line"]
+  questdb:
+    url: "${SUREMIMI_QUESTDB_URL:-http://127.0.0.1:9000/write}"
+    token: "${SUREMIMI_QUESTDB_TOKEN}"
+    measurement: "suremimi_telemetry"
+  influxdb:
+    url: "${SUREMIMI_INFLUXDB_URL:-http://127.0.0.1:8086}"
+    org: "suremimi"
+    bucket: "telemetry"
+    token: "${SUREMIMI_INFLUXDB_TOKEN}"
+    measurement: "suremimi_telemetry"

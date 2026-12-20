@@ -1,5 +1,6 @@
 # SureMimi (烁耳)
 
+[![CI](https://github.com/huishuo-infotech/sure-mimi/actions/workflows/ci.yml/badge.svg)](https://github.com/huishuo-infotech/sure-mimi/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](#quick-start--快速上手)
 [![Python 3.11+ Stdlib Only](https://img.shields.io/badge/python%20sdk-3.11%2B%20zero--dep-green.svg)](#zero-dependency-python-312-scripting--零外部依赖-python-二开)
@@ -42,7 +43,7 @@
 ## Key Capabilities / 核心能力
 
 - **Million-Tag 64-Shard SoA `TagEngine`**：每点位 24 字节紧凑热槽，支持 UNS 树状路径、UDT 模板批量实例化、绝对/百分比死区 RBE 过滤、内嵌 Rhai 微秒级表达式，以及运行时动态注册内存点与派生点。
-- **GitOps Declarative YAML ↔ SQLite Config**：通过 `project.yaml`、`devices.yaml`、`udts.yaml`、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）管理全厂设备与点位表；内置 `suremimi config validate | import | export` 双向工具链。
+- **GitOps Declarative YAML ↔ SQLite Config + Multi-Profile Overlays**：通过 `project.yaml`、`runtime.yaml`、`profiles/<name>.yaml`、`devices.yaml`、`udts.yaml`、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）一站声明运行参数、设备点位表与环境差异；支持 `${ENV:-default}` 安全占位符与 `--profile prod,line-b` 顺序叠加覆写，内置 `suremimi config validate [--profile ...] [--print-effective] | import | export` 双向工具链。
 - **Pure-Rust Multi-Protocol Southbound Drivers（支持物理写回与 API 热重载）**：
   - **OPC UA (`opcua`)**：泛用第一主力驱动（基于 `async-opcua`），支持 RBE 订阅、安全策略与双向读写。
   - **Siemens S7CommPlus (`s7plus`)**：基于辉烁独立开源的纯 Rust 协议栈 [`s7commplus-rs`](https://github.com/huishuo-infotech/s7commplus-rs) v0.2.0（零 OpenSSL/C 依赖），支持 S7-1200 / S7-1500 / PLCSIM 的 **TLS 1.3/1.2 (`rustls`)**、**Non-TLS V3 CSI SessionKey**、**Plain V1**、**Auto 自动回退**、密码/UMAC 认证、在线全局符号寻址与经典 DB 字节访问。
@@ -52,8 +53,8 @@
   - 支持 `/api/v1/derived-tags/preview` 零副作用试算、省略 `target_path` 的原位元数据覆盖，以及强制 **DAG 环路检测**。
 - **Zero-Dependency Python 3.12 Scripting Engine（零外部依赖 Python 二开）**：
   - 既可通过 `POST /api/v1/scripts` 托管运行（内置跨平台 Sidecar Worker、沙箱 `dry-run`、触发深度与源头防环、独立故障隔离与日志追踪），也可作为独立外部脚本运行（仅依赖 Python 3.11+ 标准库，离线工控机开箱即用）。
-- **Edge Historian（SDT 压缩 + CRC32 Disk WAL + 三大主流时序库）**：
-  - 断网本地分段 CRC32 WAL 持久化零丢数，网络恢复自动续传；开箱适配 **TDengine v3（自动建库建超级表）**、**QuestDB（HTTP/TCP ILP + Bearer Token）**、**InfluxDB v2 & v3（`/api/v2/write` & `/api/v3/write_lp`）** 与 **Memory** 缓存。
+- **Edge Historian（SDT 压缩 + CRC32 Disk WAL + 多超级表/多库路由 + 三大主流时序库）**：
+  - 断网本地分段 CRC32 WAL 持久化零丢数，网络恢复自动续传；开箱适配 **TDengine v3（支持复数超级表：窄表类型特化 `numeric`/`bool`/`string` + 同 UDT 多列宽表对齐聚合 + 按超级表独立分库与自定义 `TAGS`）**、**QuestDB（HTTP/TCP ILP + 多表路由）**、**InfluxDB v2 & v3（多 measurement 路由）** 与 **Memory** 缓存。
 - **Standard Northbound Interfaces & OT Security Guardrails**：
   - **MQTT 3.1.1 & Eclipse Sparkplug B v1.0**：纯 Rust 零外部依赖实现，支持 UNS JSON 模式与标准 Sparkplug B Protobuf（`NBIRTH` / `NDATA` / LWT `NDEATH` / `NCMD Node Control/Rebirth`）。
   - **Prometheus `/metrics`**（含 `/metric` 别名，Text Exposition Format `0.0.4`）实时暴露标签吞吐、内存占用、驱动连通性、Historian WAL 堆积、Python Worker 与 MQTT 状态。
@@ -121,28 +122,22 @@ SUREMIMI_HISTORIAN_SINK=tdengine docker compose --profile tdengine up --build
 SUREMIMI_MQTT_URL=mqtt://mosquitto:1883 SUREMIMI_MQTT_FORMAT=sparkplug_b docker compose --profile mqtt up --build
 ```
 
-### Production LAN Startup Example (Auth + InfluxDB/QuestDB/TDengine + Sparkplug B)
+### Production LAN Startup Example (YAML Runtime + Multi-Profile + Multi-Supertable TDengine)
+
+All runtime parameters (bind address, historian sink & multi-supertable routing, MQTT/Sparkplug B, SureAugen GAN tunnel, and per-line PLC endpoints) can live cleanly in `runtime.yaml` + `profiles/*.yaml` with `${ENV}` secret placeholders:
 
 ```bash
 export SUREMIMI_API_TOKEN="replace-with-strong-random-secret"
+export SUREMIMI_TDENGINE_PASS="replace-with-tdengine-pass"
 
-suremimi serve \
-  --bind 0.0.0.0:8091 \
-  --read-only \
-  --config-dir ./examples/starter-line \
-  --wal-dir ./data/wal \
-  --historian-sink influxdb \
-  --influxdb-url http://127.0.0.1:8086 \
-  --influxdb-org suremimi \
-  --influxdb-bucket telemetry \
-  --influxdb-token "$INFLUXDB_TOKEN" \
-  --mqtt-url mqtt://127.0.0.1:1883 \
-  --mqtt-format sparkplug_b \
-  --mqtt-group-id PlantA \
-  --mqtt-node-id mimi-edge-01
+# 1. Inspect effective merged config & per-tag super-table routing (secrets redacted)
+suremimi config validate examples/starter-line --profile prod,line-b --print-effective
+
+# 2. Launch with one concise command (CLI flags still override Env > Profile > runtime.yaml!)
+suremimi serve --config-dir examples/starter-line --profile prod,line-b
 ```
 
-> See [`SECURITY.md`](SECURITY.md) for industrial OT deployment hardening (`--api-token`, `--read-only`, `--disable-python-worker`).
+> Direct CLI-only startup (without `runtime.yaml`) remains 100% supported for quick scripts and containers. See [`SECURITY.md`](SECURITY.md) for industrial OT deployment hardening (`--api-token`, `--read-only`, `--disable-python-worker`).
 
 ---
 

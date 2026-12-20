@@ -1,0 +1,24 @@
+# Line-B overlay (`suremimi serve --config-dir examples/starter-line --profile prod,line-b`)
+# Reuses 100% of UDTs, tags, derived rules, and TDengine super-table routing while overriding node & PLC IPs.
+description: "Line-B production deployment overlay stacked on top of `prod`"
+
+node:
+  instance_id: "mimi-line-b-01"
+  display_name: "SureMimi Line-B Edge Collector"
+  workshop: "LineB"
+
+devices_override:
+  OPCUA_PAINT_01:
+    endpoint: "opc.tcp://10.20.2.120:4840"
+  PLC_WELD_L1:
+    endpoint: "10.20.2.101:102"
+  MODBUS_POWER_01:
+    endpoint: "10.20.2.150:502"
+
+instances_override:
+  "Plant/Weld/Line01/St01/Rob01":
+    history_tags:
+      line: "LineB"
+  "Plant/Weld/Line01/St01/Rob02":
+    history_tags:
+      line: "LineB"

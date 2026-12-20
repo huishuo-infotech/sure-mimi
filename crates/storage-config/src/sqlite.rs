@@ -5,7 +5,8 @@ use rusqlite::{params, Connection};
 use std::collections::BTreeMap;
 use std::path::Path;
 use suremimi_core_types::{
-    DeviceConfig, ProjectConfig, ScanClassConfig, TagDefinition, UdtDefinition, UdtInstanceConfig,
+    DeviceConfig, ProjectConfig, RuntimeConfig, ScanClassConfig, TagDefinition, UdtDefinition,
+    UdtInstanceConfig,
 };
 
 const SCHEMA_SQL: &str = r#"
@@ -37,7 +38,9 @@ CREATE TABLE IF NOT EXISTS udt_instances (
     base_path TEXT PRIMARY KEY,
     udt_name TEXT NOT NULL,
     device TEXT,
-    params_json TEXT NOT NULL
+    params_json TEXT NOT NULL,
+    history_target TEXT,
+    history_tags_json TEXT NOT NULL DEFAULT '{}'
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -58,6 +61,7 @@ impl SqliteConfigStore {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_migrations(&conn)?;
         Ok(Self { conn })
     }
 
@@ -65,6 +69,7 @@ impl SqliteConfigStore {
     pub fn open_in_memory() -> Result<Self, StorageConfigError> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        ensure_migrations(&conn)?;
         Ok(Self { conn })
     }
 
@@ -92,6 +97,13 @@ impl SqliteConfigStore {
             tx.execute(
                 "INSERT INTO project_meta (key, value) VALUES (?1, ?2)",
                 params!["description", desc],
+            )?;
+        }
+        if !config.runtime.is_empty() {
+            let runtime_json = serde_json::to_string(&config.runtime)?;
+            tx.execute(
+                "INSERT INTO project_meta (key, value) VALUES (?1, ?2)",
+                params!["runtime_json", runtime_json],
             )?;
         }
 
@@ -132,16 +144,19 @@ impl SqliteConfigStore {
 
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO udt_instances (base_path, udt_name, device, params_json)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO udt_instances (base_path, udt_name, device, params_json, history_target, history_tags_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for inst in &config.udt_instances {
                 let params_json = serde_json::to_string(&inst.parameters)?;
+                let history_tags_json = serde_json::to_string(&inst.history_tags)?;
                 stmt.execute(params![
                     inst.base_path,
                     inst.udt_name,
                     inst.device,
-                    params_json
+                    params_json,
+                    inst.history_target,
+                    history_tags_json
                 ])?;
             }
         }
@@ -229,7 +244,7 @@ impl SqliteConfigStore {
         let mut udt_instances = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT base_path, udt_name, device, params_json FROM udt_instances ORDER BY base_path",
+                "SELECT base_path, udt_name, device, params_json, history_target, history_tags_json FROM udt_instances ORDER BY base_path",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -237,16 +252,29 @@ impl SqliteConfigStore {
                     row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, String>(5)?,
                 ))
             })?;
             for row in rows {
-                let (base_path, udt_name, device, params_json) = row?;
+                let (
+                    base_path,
+                    udt_name,
+                    device,
+                    params_json,
+                    history_target,
+                    history_tags_json,
+                ) = row?;
                 let parameters: BTreeMap<String, String> = serde_json::from_str(&params_json)?;
+                let history_tags: BTreeMap<String, String> =
+                    serde_json::from_str(&history_tags_json).unwrap_or_default();
                 udt_instances.push(UdtInstanceConfig {
                     base_path,
                     udt_name,
                     device,
                     parameters,
+                    history_target,
+                    history_tags,
                 });
             }
         }
@@ -262,6 +290,11 @@ impl SqliteConfigStore {
             }
         }
 
+        let runtime: RuntimeConfig = match meta.remove("runtime_json") {
+            Some(json) => serde_json::from_str(&json)?,
+            None => RuntimeConfig::default(),
+        };
+
         Ok(ProjectConfig {
             name: meta
                 .remove("name")
@@ -270,13 +303,37 @@ impl SqliteConfigStore {
                 .remove("version")
                 .unwrap_or_else(|| "0.1.0".to_string()),
             description: meta.remove("description"),
+            active_profiles: Vec::new(),
+            runtime,
             scan_classes,
             devices,
             udts,
             udt_instances,
             tags,
+            tag_overrides: BTreeMap::new(),
         })
     }
+}
+
+fn ensure_migrations(conn: &Connection) -> Result<(), StorageConfigError> {
+    let mut existing = Vec::new();
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(udt_instances)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for r in rows {
+            existing.push(r?);
+        }
+    }
+    if !existing.iter().any(|c| c == "history_target") {
+        conn.execute("ALTER TABLE udt_instances ADD COLUMN history_target TEXT", [])?;
+    }
+    if !existing.iter().any(|c| c == "history_tags_json") {
+        conn.execute(
+            "ALTER TABLE udt_instances ADD COLUMN history_tags_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -287,8 +344,10 @@ mod tests {
     #[test]
     fn roundtrips_project_through_sqlite() {
         let mut store = SqliteConfigStore::open_in_memory().unwrap();
-        let mut cfg = ProjectConfig::default();
-        cfg.name = "suremimi-plant".into();
+        let mut cfg = ProjectConfig {
+            name: "suremimi-plant".into(),
+            ..ProjectConfig::default()
+        };
         cfg.devices.push(DeviceConfig {
             name: "PLC_WELD_01".into(),
             driver: "s7plus".into(),
@@ -300,6 +359,8 @@ mod tests {
             name: "WeldRobot".into(),
             description: None,
             parameters: vec!["db".into()],
+            history_target: None,
+            history_tags: BTreeMap::new(),
             members: vec![UdtMember {
                 name: "Current".into(),
                 data_type: DataType::F64,
@@ -311,6 +372,8 @@ mod tests {
                 expression: None,
                 writable: false,
                 history_enabled: true,
+                history_target: None,
+                history_tags: BTreeMap::new(),
             }],
         });
 

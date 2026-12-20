@@ -3,7 +3,7 @@
 
 > **Audience / 适用对象**：External AI coding agents (Claude, Gemini, GPT, Cursor, Codex, Antigravity) and automation engineers converting PLC tag lists, OPC UA address spaces, or Modbus register maps into production-ready **SureMimi** declarative YAML projects and Python 3.12 edge analytics scripts.
 >
-> **Source of Truth**：Every field name, enum variant, and address syntax below is extracted directly from SureMimi's Rust `serde` structs (`crates/core-types/src/config.rs`, `crates/storage-config/src/yaml.rs`, `crates/cli/src/driver_runner.rs`, `crates/driver-*/src/`). **Do not invent unlisted YAML keys.**
+> **Source of Truth**：Every field name, enum variant, and address syntax below is extracted directly from SureMimi's Rust `serde` structs (`crates/core-types/src/config.rs`, `crates/core-types/src/runtime.rs`, `crates/storage-config/src/yaml.rs`, `crates/historian/src/router.rs`, `crates/historian/src/sink.rs`, `crates/cli/src/driver_runner.rs`). **Do not invent unlisted YAML keys.**
 
 ---
 
@@ -30,7 +30,12 @@ When a user gives you a PLC tag table (Excel/CSV/TIA Portal export/Modbus PDF/OP
 
 ```text
 <project-dir>/
-├── project.yaml          # REQUIRED: project metadata & scan_classes
+├── project.yaml          # REQUIRED: project metadata, scan_classes (& optional inline `runtime:`)
+├── runtime.yaml          # OPTIONAL: unified node/server/historian/mqtt/upstream config (supports ${ENV:-default})
+├── profiles/             # OPTIONAL: multi-profile overlays (`--profile prod,line-b` or SUREMIMI_PROFILES)
+│   ├── dev.yaml          #   loopback + memory historian + sim device
+│   ├── prod.yaml         #   LAN auth + TDengine multi-supertable + Sparkplug B + physical PLCs
+│   └── line-b.yaml       #   line-specific device endpoint & node identity overlay
 ├── devices.yaml          # OPTIONAL: YAML sequence of DeviceConfig (and/or devices/*.yaml)
 ├── udts.yaml             # OPTIONAL: YAML sequence of UdtDefinition (and/or udts/*.yaml)
 ├── instances.yaml        # OPTIONAL: YAML sequence of UdtInstanceConfig (and/or instances/*.yaml)
@@ -38,6 +43,7 @@ When a user gives you a PLC tag table (Excel/CSV/TIA Portal export/Modbus PDF/OP
 ```
 
 > **Tip for large plants**: You may split any list across multiple `.yaml` / `.yml` files inside `devices/`, `udts/`, `instances/`, and `tags/`. SureMimi sorts filenames lexicographically and merges both `<stem>.yaml` and `<stem>/*.yaml`.
+> **Environment variable interpolation**: Every YAML file supports `${VAR}`, `${VAR:-default}`, `${VAR:?error message}`, and `$$` (literal `$`). Keep secrets (`api_token`, `password`, `gan_token`) in env vars while committing all topology, URLs, super-tables, and profiles cleanly to Git!
 
 ---
 
@@ -210,6 +216,8 @@ Use UDTs whenever a line has >= 2 identical machines (robots, drives, oven zones
 | `expression` | `string` | No | `null` | Embedded **Rhai** expression (`x` / `value` in scope; max 4096 ops) |
 | `writable` | `bool` | No | `false` | Set `true` to allow `POST /api/v1/tags/write` physical write-through |
 | `history_enabled` | `bool` | No | `false` | Set `true` to archive COV values through SDT + Disk WAL + Historian Sink |
+| `history_target` | `string` | No | `null` | Explicit TDengine super-table name or QuestDB/InfluxDB measurement name (also supported on `UdtDefinition`, `UdtMember`, and `UdtInstanceConfig` with precedence `member > instance > udt`) |
+| `history_tags` | `map<string, string>` | No | `{}` | Custom metadata tags attached to TDengine `TAGS` columns or ILP tags (supports `{{param}}` substitution on UDTs/instances) |
 | `initial_value` | `any` | No | `null` | Optional initial seed value (untagged scalar: `180.0`, `true`, `"IDLE"`, `0`) |
 
 #### Three Tag Patterns in `tags.yaml`
@@ -318,7 +326,114 @@ async def calc_oven_delta(ctx: TagContext, event: TagEvent) -> None:
 
 ---
 
-## 5. Runtime CLI Flags, Historian Sinks, MQTT/Sparkplug B & Security
+## 5. `runtime.yaml`, Multi-Profile Overlays & Multi-Supertable TDengine Routing
+
+All external CLI / environment parameters can live declaratively in **`runtime.yaml`** (or `project.yaml: runtime:`) and be layered via **`profiles/<name>.yaml`**.
+
+**4-Layer Precedence (highest wins)**:
+`CLI explicit flag > Environment variable (SUREMIMI_*) > Active Profile(s) in order > Base runtime.yaml > Built-in default`
+
+### 5.1 Unified `runtime.yaml` + Multi-Supertable TDengine (Narrow + UDT Wide + Multi-DB)
+
+```yaml
+node:
+  instance_id: "mimi-paint-01"
+  display_name: "SureMimi Paint Edge Collector"
+  site: "Plant-A"
+  workshop: "PaintShop"
+
+server:
+  bind: "127.0.0.1:8091"
+  wal_dir: "./.suremimi-wal"
+  read_only: false
+  disable_python_worker: false
+
+historian:
+  sink: "tdengine"                    # memory | tdengine | questdb | influxdb
+  enable_sdt: true
+  sdt_deviation: 0.15
+  sdt_max_interval_ms: 10000
+  # Cross-sink routing rules (TDengine super-table / QuestDB & InfluxDB measurement)
+  routing:
+    - match_path: "Plant/Energy/**"   # supports `*` (segment) and `**` (recursive)
+      target: "st_energy"
+      extra_tags:
+        domain: "energy"
+    - match_data_type: ["bool"]       # bool | i32 | i64 | f32 | f64 | str
+      target: "st_discrete"
+    - match_data_type: ["str"]
+      target: "st_string"
+  tdengine:
+    endpoint_url: "${SUREMIMI_TDENGINE_URL:-http://127.0.0.1:6041}"
+    database: "suremimi"
+    default_super_table: "st_analog"
+    username: "${SUREMIMI_TDENGINE_USER:-root}"
+    password: "${SUREMIMI_TDENGINE_PASS:-taosdata}"
+    super_tables:
+      - name: "st_analog"
+        mode: "narrow"                # narrow (default) | wide
+        schema: "numeric"             # universal | numeric | bool | string
+        extra_tags: ["workshop", "device", "unit"]
+      - name: "st_discrete"
+        mode: "narrow"
+        schema: "bool"
+        extra_tags: ["workshop", "device"]
+      - name: "st_string"
+        mode: "narrow"
+        schema: "string"
+      - name: "st_energy"
+        database: "suremimi_energy"   # optional per-STable database for separate KEEP/DURATION
+        mode: "narrow"
+        schema: "numeric"
+        extra_tags: ["workshop", "device", "unit", "domain"]
+      - name: "st_oven_zone"          # Wide multi-column UDT super-table!
+        database: "suremimi_process"
+        mode: "wide"
+        udt_name: "OvenZone"          # auto-derives typed columns from UDT members & auto-routes OvenZone!
+        align_window_ms: 1000         # coalesces member COV updates inside same 1s bucket
+        carry_forward: true           # carries forward last-known member values on partial COV updates
+        extra_tags: ["workshop", "device", "zone"]
+```
+
+**5-Tier Routing Specificity (most specific wins)**:
+1. Explicit `TagDefinition.history_target` (or inherited `UdtMember > UdtInstanceConfig > UdtDefinition`)
+2. First matching specific rule (`match_udt` or `match_path`)
+3. Auto-bound `wide` super-table with matching `udt_name` (keeps all members of a UDT together, even `bool`/`str` fields!)
+4. First matching generic data-type-only rule (`match_data_type` only)
+5. Fallback `default_super_table` / `measurement`
+
+### 5.2 Multi-Profile Overlays (`profiles/<name>.yaml`)
+
+Stack multiple profiles with `--profile prod,line-b` (or `SUREMIMI_PROFILES=prod,line-b`):
+
+```yaml
+# profiles/line-b.yaml
+node:
+  instance_id: "mimi-line-b-01"
+  workshop: "LineB"
+devices_override:
+  PLC_WELD_L1:
+    endpoint: "10.20.2.101:102"
+    enabled: true
+instances_override:
+  "Plant/Weld/Line01/St01/Rob01":
+    history_tags:
+      line: "LineB"
+tags_override:
+  "Plant/Energy/MainIncomer/PowerKW":
+    history_target: "st_energy"
+```
+
+Validate & inspect the final merged config + per-tag super-table routing (with secrets automatically redacted):
+
+```bash
+suremimi config validate ./examples/starter-line --profile prod,line-b --print-effective
+suremimi serve --config-dir ./examples/starter-line --profile prod,line-b
+```
+
+---
+
+## 5b. Runtime CLI Flags, Historian Sinks, MQTT/Sparkplug B & Security
 
 ```bash
 suremimi serve \
@@ -352,4 +467,5 @@ suremimi serve \
 4. **Use valid `data_type` values**: `bool`, `i32`, `i64`, `f32`, `f64`, `str`.
 5. **OPC UA endpoints MUST start with `opc.tcp://`**; if `security_policy` is NOT `"None"`, `security_mode` MUST be `"Sign"` or `"SignAndEncrypt"`.
 6. **Do NOT put `source_address` for PLC protocols on virtual tags**; for YAML-derived tags, set `device: null` (or omit `device`), set `source_address` to the **source UNS tag path**, and provide a valid Rhai `expression` referencing `x`.
-7. **Always run `suremimi config validate <dir>`** after generating YAML files to catch syntax, duplicate path, missing UDT, or bad Rhai expression errors immediately.
+7. **Always run `suremimi config validate <dir> [--profile prod,line-b] --print-effective`** after generating YAML files to catch syntax, duplicate path, missing UDT, bad Rhai expression, or unexpected super-table routing errors immediately.
+8. **NEVER commit plaintext secrets in `runtime.yaml` or `profiles/*.yaml`** — always reference them via `${SUREMIMI_API_TOKEN}`, `${SUREMIMI_TDENGINE_PASS:-taosdata}`, or `${SUREMIMI_GAN_TOKEN}`.

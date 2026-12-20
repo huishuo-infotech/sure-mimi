@@ -3,11 +3,13 @@ mod serve;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use serve::{run_serve, ServeConfig};
+use serve::{build_history_router_for_project, resolve_profiles_list, run_serve, ServeConfig};
 use std::path::PathBuf;
+use suremimi_core_types::SuperTableMode;
 use suremimi_driver_sim::{run_benchmark, BenchConfig};
+use suremimi_historian::resolve_super_table_specs;
 use suremimi_storage_config::{
-    export_to_dir, load_from_dir, write_starter_project, SqliteConfigStore,
+    export_to_dir, load_from_dir_with_profiles, write_starter_project, SqliteConfigStore,
 };
 use suremimi_tag_engine::udt::load_project_into_engine;
 use suremimi_tag_engine::{expand_project_tags, TagEngine};
@@ -25,23 +27,23 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Launch the headless SureMimi Collector Server (TagEngine + Simulator/YAML + Historian WAL + Memory/Derived Tags + Binary WS)
+    /// Launch the headless SureMimi Collector Server (TagEngine + Simulator/YAML + Multi-Profile + Historian WAL + Memory/Derived Tags + Binary WS)
     Serve {
-        /// TCP listen address (host:port)
-        #[arg(long, default_value = "127.0.0.1:8091")]
-        bind: String,
+        /// TCP listen address (host:port; overrides `runtime.yaml` `server.bind`, default `127.0.0.1:8091`)
+        #[arg(long)]
+        bind: Option<String>,
         /// Unique instance identifier for this SureMimi node in a multi-Mimi fleet
-        #[arg(long, default_value = "mimi-edge-01")]
-        instance_id: String,
+        #[arg(long)]
+        instance_id: Option<String>,
         /// Human-readable display name for this SureMimi node
-        #[arg(long, default_value = "SureMimi 边缘数采节点")]
-        display_name: String,
+        #[arg(long)]
+        display_name: Option<String>,
         /// Plant or site identifier
-        #[arg(long, default_value = "Plant-A")]
-        site: String,
+        #[arg(long)]
+        site: Option<String>,
         /// Workshop or production area identifier
-        #[arg(long, default_value = "General")]
-        workshop: String,
+        #[arg(long)]
+        workshop: Option<String>,
         /// Optional SureCore Control Plane base URL for 15s resilient node heartbeats
         #[arg(long)]
         core_url: Option<String>,
@@ -78,12 +80,12 @@ enum Commands {
         /// MQTT publish QoS (`0` or `1`; env `SUREMIMI_MQTT_QOS`)
         #[arg(long)]
         mqtt_qos: Option<u8>,
-        /// Live workshop telemetry simulation tick interval in milliseconds
-        #[arg(long, default_value_t = 250)]
-        sim_interval_ms: u64,
-        /// Directory for Historian Disk WAL segments and checkpoints
-        #[arg(long, default_value = "./.suremimi-wal")]
-        wal_dir: PathBuf,
+        /// Live workshop telemetry simulation tick interval in milliseconds (default `250`)
+        #[arg(long)]
+        sim_interval_ms: Option<u64>,
+        /// Directory for Historian Disk WAL segments and checkpoints (default `./.suremimi-wal`)
+        #[arg(long)]
+        wal_dir: Option<PathBuf>,
         /// Historian sink backend (`memory` | `tdengine` | `questdb` | `influxdb`; env `SUREMIMI_HISTORIAN_SINK`)
         #[arg(long)]
         historian_sink: Option<String>,
@@ -93,7 +95,7 @@ enum Commands {
         /// TDengine target database name (default `suremimi`; env `SUREMIMI_TDENGINE_DB`)
         #[arg(long)]
         tdengine_db: Option<String>,
-        /// TDengine super-table name (default `tag_history`; env `SUREMIMI_TDENGINE_SUPERTABLE`)
+        /// TDengine default super-table name (default `tag_history`; env `SUREMIMI_TDENGINE_SUPERTABLE`)
         #[arg(long)]
         tdengine_supertable: Option<String>,
         /// TDengine REST username (default `root`; env `SUREMIMI_TDENGINE_USER`)
@@ -126,27 +128,30 @@ enum Commands {
         /// InfluxDB measurement name (default `suremimi_telemetry`; env `SUREMIMI_INFLUXDB_MEASUREMENT`)
         #[arg(long)]
         influxdb_measurement: Option<String>,
-        /// Optional declarative YAML project directory to load instead of the built-in workshop simulator
+        /// Optional declarative YAML project directory to load (`project.yaml`, `runtime.yaml`, `profiles/*.yaml`, `devices.yaml`, ...)
         #[arg(long)]
         config_dir: Option<PathBuf>,
+        /// Active configuration profile(s) layered from `profiles/<name>.yaml` (comma-separated or repeated; env `SUREMIMI_PROFILES`)
+        #[arg(long, value_delimiter = ',')]
+        profile: Vec<String>,
         /// Optional explicit Python 3.11+ interpreter path for the managed sidecar script engine
         #[arg(long)]
         python_bin: Option<String>,
-        /// Disable the managed Python sidecar script worker
-        #[arg(long, default_value_t = false)]
-        disable_python_worker: bool,
+        /// Disable the managed Python sidecar script worker (accepts `--disable-python-worker` or `--disable-python-worker=false`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        disable_python_worker: Option<bool>,
         /// Start with an empty TagEngine when `--config-dir` is not set (disable built-in workshop simulator)
-        #[arg(long, default_value_t = false)]
-        no_sim: bool,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        no_sim: Option<bool>,
         /// Optional API bearer/key token protecting REST & WS endpoints (`Authorization: Bearer` / `X-API-Key` / `?token=`; env `SUREMIMI_API_TOKEN`)
         #[arg(long)]
         api_token: Option<String>,
-        /// Allow binding to non-loopback addresses without `--api-token` (for isolated lab/container networks only; env `SUREMIMI_ALLOW_ANONYMOUS_LAN`)
-        #[arg(long, default_value_t = false)]
-        allow_anonymous_lan: bool,
+        /// Allow binding to non-loopback addresses without `--api-token` (isolated lab networks only; env `SUREMIMI_ALLOW_ANONYMOUS_LAN`)
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        allow_anonymous_lan: Option<bool>,
         /// Disable physical southbound tag writes (`POST /api/v1/tags/write` returns 403 Forbidden; env `SUREMIMI_READ_ONLY`)
-        #[arg(long, default_value_t = false)]
-        read_only: bool,
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        read_only: Option<bool>,
         /// Monitor parent stdin pipe for EOF and shut down cleanly (zero-orphan managed sidecar mode)
         #[arg(long, default_value_t = false)]
         parent_stdin_watchdog: bool,
@@ -176,7 +181,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Scaffold a starter SureMimi declarative YAML project directory
+    /// Scaffold a starter SureMimi declarative YAML project directory (with `runtime.yaml` and `profiles/`)
     Init {
         /// Target directory to create
         dir: PathBuf,
@@ -190,13 +195,24 @@ enum Commands {
 
 #[derive(Subcommand)]
 enum ConfigAction {
-    /// Validate YAML project config, expand all UDTs, and test-load into TagEngine
-    Validate { dir: PathBuf },
-    /// Import a YAML project directory into a SQLite (WAL) config database
+    /// Validate YAML project config, apply optional `--profile` overlays, expand all UDTs, and test-load into TagEngine
+    Validate {
+        dir: PathBuf,
+        /// Active profile(s) to overlay in order (comma-separated or repeated; env `SUREMIMI_PROFILES`)
+        #[arg(long, value_delimiter = ',')]
+        profile: Vec<String>,
+        /// Print redacted effective runtime config, resolved devices, and per-tag historian super-table routing
+        #[arg(long, default_value_t = false)]
+        print_effective: bool,
+    },
+    /// Import a YAML project directory (with optional `--profile` overlays) into a SQLite (WAL) config database
     Import {
         dir: PathBuf,
         #[arg(long)]
         db: PathBuf,
+        /// Active profile(s) to overlay before importing
+        #[arg(long, value_delimiter = ',')]
+        profile: Vec<String>,
     },
     /// Export a SQLite (WAL) config database into Git-friendly YAML files
     Export {
@@ -245,6 +261,7 @@ fn main() -> Result<()> {
             influxdb_token,
             influxdb_measurement,
             config_dir,
+            profile,
             python_bin,
             disable_python_worker,
             no_sim,
@@ -288,6 +305,7 @@ fn main() -> Result<()> {
                 influxdb_token,
                 influxdb_measurement,
                 config_dir,
+                profiles: profile,
                 python_bin,
                 disable_python_worker,
                 no_sim,
@@ -390,7 +408,7 @@ fn main() -> Result<()> {
             let cfg = write_starter_project(&dir)?;
             let expanded = expand_project_tags(&cfg)?;
             println!(
-                "Initialized SureMimi project `{}` at {} ({} devices, {} UDTs, {} expanded tags).",
+                "Initialized SureMimi project `{}` at {} ({} devices, {} UDTs, {} expanded tags; runtime.yaml + profiles/{{dev,prod}}.yaml ready).",
                 cfg.name,
                 dir.display(),
                 cfg.devices.len(),
@@ -399,29 +417,132 @@ fn main() -> Result<()> {
             );
         }
         Commands::Config { action } => match action {
-            ConfigAction::Validate { dir } => {
-                let cfg = load_from_dir(&dir)?;
+            ConfigAction::Validate {
+                dir,
+                profile,
+                print_effective,
+            } => {
+                let profiles = resolve_profiles_list(&profile);
+                let cfg = load_from_dir_with_profiles(&dir, &profiles)?;
+                let expanded = expand_project_tags(&cfg)?;
                 let engine = TagEngine::new();
                 let ids = load_project_into_engine(&cfg, &engine)?;
+                let (resolved_stables, _) =
+                    resolve_super_table_specs(&cfg.runtime.historian.tdengine.super_tables, &cfg.udts);
+                let profile_str = if cfg.active_profiles.is_empty() {
+                    "base".to_string()
+                } else {
+                    cfg.active_profiles.join(",")
+                };
                 println!(
-                    "VALID: project `{}` v{} — {} scan classes, {} devices, {} UDTs, {} UDT instances, {} compiled tags.",
+                    "VALID: project `{}` v{} [profiles: {}] — {} scan classes, {} devices, {} UDTs, {} UDT instances, {} compiled tags, {} TDengine super-tables.",
                     cfg.name,
                     cfg.version,
+                    profile_str,
                     cfg.scan_classes.len(),
                     cfg.devices.len(),
                     cfg.udts.len(),
                     cfg.udt_instances.len(),
-                    ids.len()
+                    ids.len(),
+                    resolved_stables.len()
                 );
+
+                if print_effective {
+                    println!("\n--- Effective Runtime Config (secrets redacted) ---");
+                    println!("{}", serde_yaml::to_string(&cfg.runtime.redacted())?);
+
+                    println!("--- Effective Devices ({}) ---", cfg.devices.len());
+                    for d in &cfg.devices {
+                        println!(
+                            "  [{}] {} ({}) -> {}",
+                            if d.enabled { "ON " } else { "OFF" },
+                            d.name,
+                            d.driver,
+                            d.endpoint
+                        );
+                    }
+
+                    let sink_kind = cfg
+                        .runtime
+                        .historian
+                        .sink
+                        .as_deref()
+                        .unwrap_or("memory")
+                        .to_ascii_lowercase();
+                    let default_target = match sink_kind.as_str() {
+                        "questdb" => cfg
+                            .runtime
+                            .historian
+                            .questdb
+                            .measurement
+                            .as_deref()
+                            .unwrap_or("suremimi_telemetry"),
+                        "influxdb" | "influx" | "influxdb2" | "influxdb3" => cfg
+                            .runtime
+                            .historian
+                            .influxdb
+                            .measurement
+                            .as_deref()
+                            .unwrap_or("suremimi_telemetry"),
+                        _ => cfg
+                            .runtime
+                            .historian
+                            .tdengine
+                            .super_table
+                            .as_deref()
+                            .unwrap_or("tag_history"),
+                    };
+                    let site = cfg.runtime.node.site.as_deref().unwrap_or("Plant-A");
+                    let workshop = cfg.runtime.node.workshop.as_deref().unwrap_or("General");
+                    let (router, td_specs) = build_history_router_for_project(
+                        Some(&cfg),
+                        &sink_kind,
+                        default_target,
+                        site,
+                        workshop,
+                    );
+                    let default_db = cfg
+                        .runtime
+                        .historian
+                        .tdengine
+                        .database
+                        .as_deref()
+                        .unwrap_or("suremimi");
+
+                    println!(
+                        "\n--- Effective Historian Routing (sink: {sink_kind}, default: {default_target}) ---"
+                    );
+                    for tag in expanded.iter().filter(|t| t.history_enabled) {
+                        let r = router.resolve_tag_def(tag);
+                        if let Some(spec) = td_specs.iter().find(|s| s.name == r.target) {
+                            let db = spec.database.as_deref().unwrap_or(default_db);
+                            let mode_label = match spec.mode {
+                                SuperTableMode::Narrow => format!("narrow/{:?}", spec.value_schema),
+                                SuperTableMode::Wide => {
+                                    format!("wide/{} cols", spec.columns.len())
+                                }
+                            };
+                            println!("  {} -> {}.{} [{}]", tag.path, db, r.target, mode_label);
+                        } else {
+                            println!("  {} -> {}", tag.path, r.target);
+                        }
+                    }
+                }
             }
-            ConfigAction::Import { dir, db } => {
-                let cfg = load_from_dir(&dir)?;
+            ConfigAction::Import { dir, db, profile } => {
+                let profiles = resolve_profiles_list(&profile);
+                let cfg = load_from_dir_with_profiles(&dir, &profiles)?;
                 let expanded = expand_project_tags(&cfg)?;
                 let mut store = SqliteConfigStore::open(&db)?;
                 store.save_project(&cfg)?;
                 println!(
-                    "Imported `{}` ({} expanded tags) into SQLite WAL store {}",
+                    "Imported `{}` [profiles: {}] ({} expanded tags) into SQLite WAL store {}",
                     cfg.name,
+                    if cfg.active_profiles.is_empty() {
+                        "base".to_string()
+                    } else {
+                        cfg.active_profiles.join(",")
+                    },
                     expanded.len(),
                     db.display()
                 );
