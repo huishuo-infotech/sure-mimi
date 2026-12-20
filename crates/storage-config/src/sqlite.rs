@@ -308,6 +308,7 @@ impl SqliteConfigStore {
             scan_classes,
             devices,
             udts,
+            ontology_types: Vec::new(),
             udt_instances,
             tags,
             tag_overrides: BTreeMap::new(),

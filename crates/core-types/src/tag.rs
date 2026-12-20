@@ -63,7 +63,7 @@ pub enum DataType {
     Null = 0,
     #[serde(alias = "Bool", alias = "BOOL", alias = "Boolean", alias = "boolean")]
     Bool = 1,
-    #[serde(alias = "I32", alias = "Int32", alias = "int32")]
+    #[serde(alias = "I32", alias = "Int32", alias = "int32", alias = "Int16", alias = "int16")]
     I32 = 2,
     #[serde(alias = "I64", alias = "Int64", alias = "int64", alias = "Int", alias = "int")]
     I64 = 3,

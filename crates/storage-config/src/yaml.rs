@@ -8,9 +8,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use suremimi_core_types::{
     DataType, DeadbandMode, DeviceConfig, HistorianRuntimeConfig, HistoryRouteRule,
-    NarrowValueSchema, NodeRuntimeConfig, ProfileOverlayConfig, ProjectConfig, RuntimeConfig,
-    ScanClassConfig, ServerRuntimeConfig, SuperTableMode, TagDefinition, TagOverride,
-    TdengineRuntimeConfig, TdengineSuperTableSpec, UdtDefinition, UdtInstanceConfig, UdtMember,
+    NarrowValueSchema, NodeRuntimeConfig, OntologyObjectTypeConfig, ProfileOverlayConfig,
+    ProjectConfig, RuntimeConfig, ScanClassConfig, ServerRuntimeConfig, SuperTableMode,
+    TagDefinition, TagOverride, TdengineRuntimeConfig, TdengineSuperTableSpec, UdtDefinition,
+    UdtInstanceConfig, UdtMember,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -249,7 +250,17 @@ where
     }
 
     let devices: Vec<DeviceConfig> = load_list_file_and_dir(dir, "devices", &env_lookup)?;
-    let udts: Vec<UdtDefinition> = load_list_file_and_dir(dir, "udts", &env_lookup)?;
+    let mut udts: Vec<UdtDefinition> = load_list_file_and_dir(dir, "udts", &env_lookup)?;
+    let ontology_types: Vec<OntologyObjectTypeConfig> = load_ontology_types(dir, &env_lookup)?;
+    // Compile unified Equipment Ontology ObjectTypes into UDT definitions (upserting by id/name)
+    for ot in &ontology_types {
+        let compiled = ot.into_udt_definition();
+        if let Some(existing) = udts.iter_mut().find(|u| u.name == compiled.name) {
+            *existing = compiled;
+        } else {
+            udts.push(compiled);
+        }
+    }
     let udt_instances: Vec<UdtInstanceConfig> =
         load_list_file_and_dir(dir, "instances", &env_lookup)?;
     let tags: Vec<TagDefinition> = load_list_file_and_dir(dir, "tags", &env_lookup)?;
@@ -263,6 +274,7 @@ where
         scan_classes: manifest.scan_classes,
         devices,
         udts,
+        ontology_types,
         udt_instances,
         tags,
         tag_overrides: BTreeMap::new(),
@@ -434,6 +446,62 @@ fn merge_tag_override(dst: &mut TagOverride, src: &TagOverride) {
     }
 }
 
+fn load_ontology_types<F>(
+    root: &Path,
+    env_lookup: &F,
+) -> Result<Vec<OntologyObjectTypeConfig>, StorageConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut items = Vec::new();
+
+    // 1. Optional `ontology.yaml` (YAML sequence of ObjectType documents)
+    let single_file = root.join("ontology.yaml");
+    if single_file.exists() {
+        let raw = fs::read_to_string(&single_file)?;
+        let content = interpolate_env_vars_with(&raw, env_lookup)?;
+        if !content.trim().is_empty() {
+            if let Ok(mut list) = serde_yaml::from_str::<Vec<OntologyObjectTypeConfig>>(&content) {
+                items.append(&mut list);
+            } else {
+                let single: OntologyObjectTypeConfig = serde_yaml::from_str(&content)?;
+                items.push(single);
+            }
+        }
+    }
+
+    // 2. Optional `ontology/*.ontology.yaml` or `ontology/*.{yaml,yml}` (each file is one ObjectType or list)
+    let sub_dir = root.join("ontology");
+    if sub_dir.is_dir() {
+        let mut entries: Vec<_> = fs::read_dir(&sub_dir)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .and_then(|s| s.to_str())
+                    .map(|ext| matches!(ext, "yaml" | "yml"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        entries.sort();
+        for file in entries {
+            let raw = fs::read_to_string(&file)?;
+            let content = interpolate_env_vars_with(&raw, env_lookup)?;
+            if content.trim().is_empty() {
+                continue;
+            }
+            if let Ok(single) = serde_yaml::from_str::<OntologyObjectTypeConfig>(&content) {
+                items.push(single);
+            } else {
+                let mut list: Vec<OntologyObjectTypeConfig> = serde_yaml::from_str(&content)?;
+                items.append(&mut list);
+            }
+        }
+    }
+
+    Ok(items)
+}
+
 fn load_list_file_and_dir<T, F>(
     root: &Path,
     stem: &str,
@@ -514,6 +582,16 @@ pub fn export_to_dir(
         let mut udts = config.udts.clone();
         udts.sort_by(|a, b| a.name.cmp(&b.name));
         fs::write(dir.join("udts.yaml"), serde_yaml::to_string(&udts)?)?;
+    }
+    if !config.ontology_types.is_empty() {
+        let ont_dir = dir.join("ontology");
+        fs::create_dir_all(&ont_dir)?;
+        for ot in &config.ontology_types {
+            fs::write(
+                ont_dir.join(format!("{}.ontology.yaml", ot.id)),
+                serde_yaml::to_string(ot)?,
+            )?;
+        }
     }
     if !config.udt_instances.is_empty() {
         let mut instances = config.udt_instances.clone();
@@ -929,6 +1007,117 @@ tags_override:
             }
             other => panic!("unexpected error: {other:?}"),
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loads_unified_ontology_yaml_and_compiles_into_udts_and_instances() {
+        let tmp = std::env::temp_dir().join(format!(
+            "suremimi-ontology-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("ontology")).unwrap();
+
+        fs::write(
+            tmp.join("project.yaml"),
+            "name: ontology-demo\nversion: 0.1.0\n",
+        )
+        .unwrap();
+
+        // Unified `*.ontology.yaml` carrying both OT data contract AND UI projections (symbol/drawer/detail)
+        fs::write(
+            tmp.join("ontology/vfd_fan.ontology.yaml"),
+            r#"
+apiVersion: sureaugen.ontology/v1
+kind: ObjectType
+id: vfd_fan
+name: 变频离心风机
+group: 工艺驱动设备
+parameters: [dbNo]
+historyTarget: st_vfd_fan
+properties:
+  - key: FreqHz
+    label: 变频输出频率
+    dataType: Float32
+    unit: Hz
+    sourceAddressTemplate: "sym:DB_{{dbNo}}.FreqHz"
+    deadbandMode: Absolute
+    deadbandValue: 0.1
+    scanClass: fast_100ms
+  - key: SafetyOk
+    path: IL/SafetyOk
+    dataType: Bool
+    sourceAddressTemplate: "sym:DB_{{dbNo}}.SafetyOk"
+actions:
+  - key: Start
+    path: CB/Start
+    controlType: pulse
+    highRisk: false
+  - key: FreqSP
+    path: CB/FreqSP
+    controlType: setpoint
+    unit: Hz
+symbol:
+  viewBox: "-24 -24 48 48"
+  primaryMetric: FreqHz
+  svgBody: "<circle cx='0' cy='0' r='20' />"
+drawer:
+  sections:
+    - id: hero
+      kind: hero_kv
+      title: 实时运行指标
+"#,
+        )
+        .unwrap();
+
+        // Pure-data logical ontology WITHOUT `symbol`
+        fs::write(
+            tmp.join("ontology/plc_diag.ontology.yaml"),
+            r#"
+apiVersion: sureaugen.ontology/v1
+kind: ObjectType
+id: plc_diag
+name: PLC 扫描诊断
+properties:
+  - key: ScanCycleMs
+    dataType: Float32
+    unit: ms
+"#,
+        )
+        .unwrap();
+
+        // `instances.yaml` referencing `ontology_type` directly
+        fs::write(
+            tmp.join("instances.yaml"),
+            r#"
+- base_path: "Plant/Paint/L1VVB1/513VA"
+  ontology_type: "vfd_fan"
+  device: "PLC_PT01"
+  parameters:
+    dbNo: "101"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_from_dir(&tmp).unwrap();
+        assert_eq!(loaded.ontology_types.len(), 2);
+        assert!(loaded.ontology_types.iter().any(|o| o.id == "vfd_fan"));
+        assert!(loaded.ontology_types.iter().any(|o| o.id == "plc_diag"));
+
+        // Compiled seamlessly into `project.udts` (2 properties + 2 actions = 4 members)
+        let fan_udt = loaded.udts.iter().find(|u| u.name == "vfd_fan").unwrap();
+        assert_eq!(fan_udt.history_target.as_deref(), Some("st_vfd_fan"));
+        assert_eq!(fan_udt.members.len(), 4);
+        assert!(fan_udt.members.iter().any(|m| m.name == "FreqHz" && m.unit.as_deref() == Some("Hz")));
+        assert!(fan_udt.members.iter().any(|m| m.name == "IL/SafetyOk" && m.data_type == DataType::Bool));
+        assert!(fan_udt.members.iter().any(|m| m.name == "CB/Start" && m.writable && m.data_type == DataType::Bool));
+        assert!(fan_udt.members.iter().any(|m| m.name == "CB/FreqSP" && m.writable && m.data_type == DataType::F32));
+
+        // Instance resolved via `ontology_type` alias
+        assert_eq!(loaded.udt_instances.len(), 1);
+        assert_eq!(loaded.udt_instances[0].udt_name, "vfd_fan");
 
         let _ = fs::remove_dir_all(&tmp);
     }

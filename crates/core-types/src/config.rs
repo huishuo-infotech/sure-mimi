@@ -11,10 +11,13 @@ use std::collections::BTreeMap;
 pub enum DeadbandMode {
     /// Emit on any change of value or quality.
     #[default]
+    #[serde(alias = "None", alias = "NONE")]
     None = 0,
     /// Emit when `|new - last_emitted| >= deadband_value`.
+    #[serde(alias = "Absolute", alias = "ABSOLUTE")]
     Absolute = 1,
     /// Emit when `|new - last_emitted| >= |last_emitted| * (deadband_value / 100.0)`.
+    #[serde(alias = "Percent", alias = "PERCENT")]
     Percent = 2,
 }
 
@@ -109,21 +112,206 @@ pub struct UdtDefinition {
     pub members: Vec<UdtMember>,
 }
 
-/// Concrete instantiation of a UDT at a UNS base path.
+/// Concrete instantiation of a UDT or unified Ontology ObjectType at a UNS base path.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UdtInstanceConfig {
     pub base_path: String,
+    #[serde(alias = "ontology_type", alias = "ontologyType")]
     pub udt_name: String,
     #[serde(default)]
     pub device: Option<String>,
     #[serde(default)]
     pub parameters: BTreeMap<String, String>,
-    /// Optional per-instance historian target overriding the UDT default.
+    /// Optional per-instance historian target overriding the UDT/Ontology default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_target: Option<String>,
-    /// Optional per-instance metadata tags (merged over UDT tags; supports `{{param}}` templates).
+    /// Optional per-instance metadata tags (merged over UDT/Ontology tags; supports `{{param}}` templates).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history_tags: BTreeMap<String, String>,
+}
+
+/// Property definition inside a unified `*.ontology.yaml` (`sureaugen.ontology/v1` `ObjectType`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyPropertyConfig {
+    pub key: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(alias = "data_type")]
+    pub data_type: DataType,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub writable: bool,
+    #[serde(default, alias = "source_address_template")]
+    pub source_address_template: Option<String>,
+    #[serde(default)]
+    pub expression: Option<String>,
+    #[serde(default, alias = "deadband_mode")]
+    pub deadband_mode: DeadbandMode,
+    #[serde(default, alias = "deadband_value")]
+    pub deadband_value: f32,
+    #[serde(default = "default_scan_class", alias = "scan_class")]
+    pub scan_class: String,
+    #[serde(default = "default_true", alias = "history_enabled")]
+    pub history_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "history_target")]
+    pub history_target: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", alias = "history_tags")]
+    pub history_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+/// Governed control action inside a unified `*.ontology.yaml` (`ObjectType`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyActionConfig {
+    pub key: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default = "default_action_control_type", alias = "control_type")]
+    pub control_type: String,
+    #[serde(default)]
+    pub unit: Option<String>,
+    #[serde(default, alias = "high_risk")]
+    pub high_risk: bool,
+    #[serde(default, alias = "source_address_template")]
+    pub source_address_template: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+fn default_action_control_type() -> String {
+    "pulse".to_string()
+}
+
+/// Unified Equipment Ontology OT data contract (`apiVersion: sureaugen.ontology/v1`, `kind: ObjectType`).
+///
+/// SureMimi is a strictly headless OT edge collector: it consumes ONLY the data contract
+/// (`properties`, `actions`, `parameters`, historian routing) from shared `*.ontology.yaml`
+/// files so UDTs derive directly from the unified plant ontology. Any presentation fields
+/// (`symbol`, `drawer`, `detail`, `links`) are ignored automatically by serde.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OntologyObjectTypeConfig {
+    #[serde(default = "default_ontology_api_version")]
+    pub api_version: String,
+    #[serde(default = "default_ontology_kind")]
+    pub kind: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub parameters: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "history_target")]
+    pub history_target: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", alias = "history_tags")]
+    pub history_tags: BTreeMap<String, String>,
+    #[serde(default)]
+    pub properties: Vec<OntologyPropertyConfig>,
+    #[serde(default)]
+    pub actions: Vec<OntologyActionConfig>,
+}
+
+fn default_ontology_api_version() -> String {
+    "sureaugen.ontology/v1".to_string()
+}
+
+fn default_ontology_kind() -> String {
+    "ObjectType".to_string()
+}
+
+impl OntologyObjectTypeConfig {
+    /// Convert this unified Ontology ObjectType's OT data contract (`properties` + `actions`)
+    /// into a standard SureMimi [`UdtDefinition`] for tag expansion and historian super-table routing.
+    pub fn into_udt_definition(&self) -> UdtDefinition {
+        let mut members = Vec::with_capacity(self.properties.len() + self.actions.len());
+        let mut seen = std::collections::BTreeSet::new();
+
+        for p in &self.properties {
+            let member_name = p
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&p.key)
+                .trim_start_matches('/')
+                .to_string();
+            seen.insert(member_name.clone());
+            members.push(UdtMember {
+                name: member_name,
+                data_type: p.data_type,
+                unit: p.unit.clone(),
+                deadband_mode: p.deadband_mode,
+                deadband_value: p.deadband_value,
+                scan_class: if p.scan_class.trim().is_empty() {
+                    default_scan_class()
+                } else {
+                    p.scan_class.clone()
+                },
+                source_address_template: p.source_address_template.clone(),
+                expression: p.expression.clone(),
+                writable: p.writable,
+                history_enabled: p.history_enabled,
+                history_target: p.history_target.clone(),
+                history_tags: p.history_tags.clone(),
+            });
+        }
+
+        for a in &self.actions {
+            let member_name = a
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&a.key)
+                .trim_start_matches('/')
+                .to_string();
+            if seen.contains(&member_name) {
+                continue;
+            }
+            seen.insert(member_name.clone());
+            let dt = match a.control_type.to_lowercase().as_str() {
+                "pulse" | "toggle" => DataType::Bool,
+                "text_input" => DataType::Str,
+                _ => DataType::F32,
+            };
+            members.push(UdtMember {
+                name: member_name,
+                data_type: dt,
+                unit: a.unit.clone(),
+                deadband_mode: DeadbandMode::None,
+                deadband_value: 0.0,
+                scan_class: default_scan_class(),
+                source_address_template: a.source_address_template.clone(),
+                expression: None,
+                writable: true,
+                history_enabled: false,
+                history_target: None,
+                history_tags: BTreeMap::new(),
+            });
+        }
+
+        UdtDefinition {
+            name: self.id.clone(),
+            description: self.description.clone().or_else(|| self.name.clone()),
+            parameters: self.parameters.clone(),
+            history_target: self.history_target.clone(),
+            history_tags: self.history_tags.clone(),
+            members,
+        }
+    }
 }
 
 /// Standalone or expanded concrete tag definition.
@@ -188,6 +376,9 @@ pub struct ProjectConfig {
     pub devices: Vec<DeviceConfig>,
     #[serde(default)]
     pub udts: Vec<UdtDefinition>,
+    /// Unified Equipment Ontology types (`ontology/*.ontology.yaml`), auto-compiled into `udts`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ontology_types: Vec<OntologyObjectTypeConfig>,
     #[serde(default)]
     pub udt_instances: Vec<UdtInstanceConfig>,
     #[serde(default)]
@@ -228,6 +419,7 @@ impl Default for ProjectConfig {
             ],
             devices: Vec::new(),
             udts: Vec::new(),
+            ontology_types: Vec::new(),
             udt_instances: Vec::new(),
             tags: Vec::new(),
             tag_overrides: BTreeMap::new(),

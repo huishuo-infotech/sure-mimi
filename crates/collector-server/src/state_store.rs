@@ -81,6 +81,9 @@ pub struct PersistedState {
     pub drivers: Vec<DynamicDriverSpec>,
     #[serde(default)]
     pub scripts: Vec<PersistedScriptMeta>,
+    /// Unified Equipment Ontology YAML definitions (`id -> *.ontology.yaml`).
+    #[serde(default)]
+    pub ontology_types: BTreeMap<String, String>,
 }
 
 impl Default for PersistedState {
@@ -93,6 +96,7 @@ impl Default for PersistedState {
             applied_revisions: BTreeMap::new(),
             drivers: Vec::new(),
             scripts: Vec::new(),
+            ontology_types: BTreeMap::new(),
         }
     }
 }
@@ -106,6 +110,8 @@ pub struct RestoreSummary {
     pub drivers_restored: usize,
     #[serde(default)]
     pub scripts_restored: usize,
+    #[serde(default)]
+    pub ontology_types_restored: usize,
     pub recovered_from_corrupt: bool,
 }
 

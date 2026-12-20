@@ -3652,3 +3652,118 @@ async fn prometheus_metrics_and_northbound_mqtt_sparkplug_b_e2e() {
     mqtt_handle.abort();
     broker_handle.abort();
 }
+
+#[tokio::test]
+async fn ontology_ot_contract_derives_udt_strips_ui_and_instantiates_live_uns_tags() {
+    let h = TestHarness::start("ontology-ot-udt").await;
+    let http = reqwest::Client::new();
+
+    // Shared `*.ontology.yaml` containing BOTH OT contract and UI projections (symbol/drawer/detail)
+    let shared_ontology_yaml = r#"
+apiVersion: sureaugen.ontology/v1
+kind: ObjectType
+id: vfd_fan
+name: 变频离心风机
+group: 工艺驱动设备
+parameters: [dbNo]
+historyTarget: st_vfd_fan
+properties:
+  - key: FreqHz
+    label: 变频输出频率
+    dataType: Float32
+    unit: Hz
+    deadbandMode: Absolute
+    deadbandValue: 0.1
+    fallback: "44.5"
+  - key: SafetyOk
+    path: IL/SafetyOk
+    dataType: Bool
+actions:
+  - key: Start
+    path: CB/Start
+    controlType: pulse
+  - key: FreqSP
+    path: CB/FreqSP
+    controlType: setpoint
+    unit: Hz
+symbol:
+  viewBox: "-24 -24 48 48"
+  svgBody: "<circle cx='0' cy='0' r='20' />"
+drawer:
+  sections:
+    - id: hero
+      kind: hero_kv
+      title: 实时工况
+"#;
+
+    // 1. PUT `/api/v1/ontology/vfd_fan`
+    let put_resp = http
+        .put(format!("{}/api/v1/ontology/vfd_fan", h.base_url()))
+        .json(&serde_json::json!({ "yaml": shared_ontology_yaml }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_resp.status(), reqwest::StatusCode::OK);
+    let put_body: serde_json::Value = put_resp.json().await.unwrap();
+    assert_eq!(put_body["id"], "vfd_fan");
+    assert_eq!(put_body["membersCount"], 4);
+    assert_eq!(put_body["udt"]["name"], "vfd_fan");
+    assert_eq!(put_body["udt"]["history_target"], "st_vfd_fan");
+
+    // 2. GET `/api/v1/ontology` confirms headless SureMimi kept ONLY the OT data contract (no symbol/drawer)
+    let list_body: serde_json::Value = http
+        .get(format!("{}/api/v1/ontology", h.base_url()))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let items = list_body["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    let stored_yaml = items[0]["yaml"].as_str().unwrap();
+    assert!(stored_yaml.contains("FreqHz"));
+    assert!(!stored_yaml.contains("svgBody"), "headless SureMimi must not persist UI SVG");
+    assert!(!stored_yaml.contains("drawer"), "headless SureMimi must not persist UI drawer");
+
+    // 3. POST `/api/v1/ontology/vfd_fan/instantiate` expands UDT members into live UNS tags
+    let inst_resp = http
+        .post(format!("{}/api/v1/ontology/vfd_fan/instantiate", h.base_url()))
+        .json(&serde_json::json!({ "basePath": "Plant/Paint/L1VVB1/513VA" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inst_resp.status(), reqwest::StatusCode::OK);
+    let inst_body: serde_json::Value = inst_resp.json().await.unwrap();
+    let created = inst_body["tagsCreated"].as_array().unwrap();
+    assert_eq!(created.len(), 4);
+    assert!(created
+        .iter()
+        .any(|v| v.as_str() == Some("Plant/Paint/L1VVB1/513VA/FreqHz")));
+    assert!(created
+        .iter()
+        .any(|v| v.as_str() == Some("Plant/Paint/L1VVB1/513VA/CB/FreqSP")));
+
+    // 4. Live tags are immediately queryable via `/api/v1/tags`
+    let tags_body: serde_json::Value = http
+        .get(format!(
+            "{}/api/v1/tags?prefix=Plant/Paint/L1VVB1/513VA",
+            h.base_url()
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tags = tags_body["tags"].as_array().unwrap();
+    assert!(tags.len() >= 4, "expected >=4 instantiated UNS tags, got {}", tags.len());
+
+    // 5. DELETE `/api/v1/ontology/vfd_fan`
+    let del_resp = http
+        .delete(format!("{}/api/v1/ontology/vfd_fan", h.base_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+}

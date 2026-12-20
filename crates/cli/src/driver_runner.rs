@@ -815,6 +815,7 @@ mod tests {
                 params: BTreeMap::from([("unit_id".into(), "1".into())]),
             }],
             udts: Vec::new(),
+            ontology_types: Vec::new(),
             udt_instances: Vec::new(),
             tags: vec![TagDefinition {
                 path: "Plant/Energy/Meter01/PowerW".into(),
@@ -926,6 +927,7 @@ mod tests {
                 params: BTreeMap::from([("unit_id".into(), "1".into())]),
             }],
             udts: Vec::new(),
+            ontology_types: Vec::new(),
             udt_instances: Vec::new(),
             tags: vec![
                 // 1. Standalone tag with YAML initial_value

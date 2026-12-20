@@ -1589,6 +1589,20 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         );
     }
 
+    // Seed any declarative `ontology/*.ontology.yaml` OT contracts loaded from the project directory
+    if let Some(project) = &loaded_project {
+        if !project.ontology_types.is_empty() {
+            let mut guard = state.ontology_types.write();
+            for ot in &project.ontology_types {
+                if !guard.contains_key(&ot.id) {
+                    if let Ok(yaml) = serde_yaml::to_string(ot) {
+                        guard.insert(ot.id.clone(), yaml);
+                    }
+                }
+            }
+        }
+    }
+
     // 5. Wire live COV Bridge (TagEngine -> Binary WS Hub + DerivedTagEngine + Historian)
     let cov_bridge = state.spawn_cov_bridge(256);
 

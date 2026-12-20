@@ -24,13 +24,13 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
-use suremimi_core_types::{DataType, Quality, TagId, TagValue, Vtq};
+use suremimi_core_types::{DataType, OntologyObjectTypeConfig, Quality, TagId, TagValue, UdtDefinition, Vtq};
 use suremimi_historian::{DownsampleMode, HistoryQueryRequest, HistorySink, SdtConfig};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
@@ -91,6 +91,16 @@ pub fn build_router(state: CollectorState) -> Router {
         .route(
             "/api/v1/tag-configs/{id}",
             delete(delete_derived_tag_handler),
+        )
+        // Unified Ontology OT Data Contracts (UDTs derived directly from plant ontology)
+        .route("/api/v1/ontology", get(list_ontology_handler))
+        .route(
+            "/api/v1/ontology/{id}",
+            put(upsert_ontology_handler).delete(delete_ontology_handler),
+        )
+        .route(
+            "/api/v1/ontology/{id}/instantiate",
+            post(instantiate_ontology_handler),
         )
         // Managed Python Script Engine (static routes before `{id}`)
         .route(
@@ -2258,4 +2268,263 @@ async fn ws_worker_handler(
 
     let mgr = state.script_manager.clone();
     ws.on_upgrade(move |socket| mgr.handle_worker_ws_connection(socket, state))
+}
+
+// ============================================================================
+// Unified Ontology OT Data Contract APIs (Headless UDT Derivation)
+// ============================================================================
+
+fn valid_ontology_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.as_bytes()[0].is_ascii_lowercase().then_some(true).or_else(|| id.as_bytes()[0].is_ascii_digit().then_some(true)).is_some()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OntologyListItem {
+    id: String,
+    name: String,
+    members_count: usize,
+    udt: UdtDefinition,
+    yaml: String,
+}
+
+#[derive(Serialize)]
+struct OntologyListResponse {
+    items: Vec<OntologyListItem>,
+}
+
+async fn list_ontology_handler(State(state): State<CollectorState>) -> Response {
+    let entries = state.list_ontology_yamls();
+    let mut items = Vec::with_capacity(entries.len());
+    for (id, raw_yaml) in entries {
+        if let Ok(ot) = serde_yaml::from_str::<OntologyObjectTypeConfig>(&raw_yaml) {
+            let udt = ot.into_udt_definition();
+            items.push(OntologyListItem {
+                id,
+                name: ot.name.unwrap_or_else(|| ot.id.clone()),
+                members_count: udt.members.len(),
+                udt,
+                yaml: raw_yaml,
+            });
+        }
+    }
+    (StatusCode::OK, Json(OntologyListResponse { items })).into_response()
+}
+
+#[derive(Deserialize)]
+struct UpsertOntologyRequest {
+    yaml: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertOntologyResponse {
+    id: String,
+    name: String,
+    members_count: usize,
+    udt: UdtDefinition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_path: Option<String>,
+}
+
+async fn upsert_ontology_handler(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpsertOntologyRequest>,
+) -> Response {
+    let clean_id = id.trim();
+    if !valid_ontology_id(clean_id) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid ontology id `{clean_id}` (must match ^[a-z0-9][a-z0-9_-]{{0,63}}$)"),
+        );
+    }
+
+    let mut ot: OntologyObjectTypeConfig = match serde_yaml::from_str(&req.yaml) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("invalid ontology OT contract YAML: {err}"),
+            );
+        }
+    };
+    if ot.id.trim().is_empty() {
+        ot.id = clean_id.to_string();
+    } else if ot.id.trim() != clean_id {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            format!("YAML id `{}` does not match route id `{clean_id}`", ot.id),
+        );
+    }
+
+    // Re-serialize strictly the headless OT data contract (strips any UI-only presentation keys)
+    let ot_yaml = match serde_yaml::to_string(&ot) {
+        Ok(s) => s,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to serialize OT ontology contract: {err}"),
+            );
+        }
+    };
+    let udt = ot.into_udt_definition();
+    let saved_path = state.upsert_ontology_yaml(clean_id.to_string(), ot_yaml);
+
+    (
+        StatusCode::OK,
+        Json(UpsertOntologyResponse {
+            id: clean_id.to_string(),
+            name: ot.name.unwrap_or_else(|| clean_id.to_string()),
+            members_count: udt.members.len(),
+            udt,
+            saved_path,
+        }),
+    )
+        .into_response()
+}
+
+async fn delete_ontology_handler(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+) -> Response {
+    let clean_id = id.trim();
+    if !valid_ontology_id(clean_id) {
+        return api_error(StatusCode::BAD_REQUEST, format!("invalid ontology id `{clean_id}`"));
+    }
+    if state.delete_ontology_yaml(clean_id) {
+        (StatusCode::OK, Json(serde_json::json!({ "deleted": clean_id }))).into_response()
+    } else {
+        api_error(StatusCode::NOT_FOUND, format!("ontology `{clean_id}` not found"))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InstantiateOntologyRequest {
+    base_path: String,
+    #[serde(default)]
+    record_history: Option<bool>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InstantiateOntologyResponse {
+    ontology_id: String,
+    base_path: String,
+    tags_created: Vec<String>,
+}
+
+async fn instantiate_ontology_handler(
+    State(state): State<CollectorState>,
+    Path(id): Path<String>,
+    Json(req): Json<InstantiateOntologyRequest>,
+) -> Response {
+    let clean_id = id.trim();
+    let Some(raw_yaml) = state.get_ontology_yaml(clean_id) else {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            format!("ontology `{clean_id}` is not registered on this SureMimi node"),
+        );
+    };
+    let base_path = req.base_path.trim().trim_matches('/');
+    if base_path.is_empty() {
+        return api_error(StatusCode::BAD_REQUEST, "basePath must not be empty");
+    }
+
+    let ot: OntologyObjectTypeConfig = match serde_yaml::from_str(&raw_yaml) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("stored ontology `{clean_id}` failed to parse: {err}"),
+            );
+        }
+    };
+    let udt = ot.into_udt_definition();
+    let now = Utc::now()
+        .timestamp_nanos_opt()
+        .unwrap_or_else(|| Utc::now().timestamp_millis() * 1_000_000);
+    let mut tags_created = Vec::with_capacity(udt.members.len());
+
+    // Build fallback lookup by member path/key for clean initial values
+    let mut fallbacks: BTreeMap<String, String> = BTreeMap::new();
+    for p in &ot.properties {
+        if let Some(fb) = &p.fallback {
+            let m_name = p
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&p.key)
+                .trim_start_matches('/')
+                .to_string();
+            fallbacks.insert(m_name, fb.clone());
+        }
+    }
+
+    for member in &udt.members {
+        let full_path = format!("{base_path}/{}", member.name.trim_start_matches('/'));
+        let record_history = req.record_history.unwrap_or(member.history_enabled);
+        let (tag_id, _) = match state
+            .tag_engine
+            .register_memory_tag(&full_path, member.data_type, record_history)
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to register tag `{full_path}`: {err}"),
+                );
+            }
+        };
+
+        state.memory_tags.upsert(
+            tag_id,
+            full_path.clone(),
+            TagKind::Memory,
+            member.data_type,
+            member.name.clone(),
+            member.unit.clone().unwrap_or_default(),
+            format!("Instantiated from ontology `{clean_id}`"),
+            record_history,
+            None,
+        );
+        state.subscription_hub.notify_tag_registered(tag_id, &full_path);
+
+        if let Some(fb) = fallbacks.get(&member.name) {
+            let init_val = match member.data_type {
+                DataType::F32 => fb.parse::<f32>().ok().map(TagValue::F32),
+                DataType::F64 => fb.parse::<f64>().ok().map(TagValue::F64),
+                DataType::I32 => fb.parse::<i32>().ok().map(TagValue::I32),
+                DataType::I64 => fb.parse::<i64>().ok().map(TagValue::I64),
+                DataType::Bool => fb.parse::<bool>().ok().map(TagValue::Bool),
+                DataType::Str => Some(TagValue::Str(fb.clone().into())),
+                DataType::Null => None,
+            };
+            if let Some(val) = init_val {
+                let _ = state
+                    .tag_engine
+                    .write_value(tag_id, &val, now, Quality::UNCERTAIN_INITIAL);
+            }
+        }
+        tags_created.push(full_path);
+    }
+
+    state.persist_state();
+
+    (
+        StatusCode::OK,
+        Json(InstantiateOntologyResponse {
+            ontology_id: clean_id.to_string(),
+            base_path: base_path.to_string(),
+            tags_created,
+        }),
+    )
+        .into_response()
 }

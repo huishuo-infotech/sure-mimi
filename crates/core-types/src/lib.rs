@@ -6,7 +6,8 @@ pub mod runtime;
 pub mod tag;
 
 pub use config::{
-    DeadbandMode, DeviceConfig, ProjectConfig, ScanClassConfig, TagDefinition, UdtDefinition,
+    DeadbandMode, DeviceConfig, OntologyActionConfig, OntologyObjectTypeConfig,
+    OntologyPropertyConfig, ProjectConfig, ScanClassConfig, TagDefinition, UdtDefinition,
     UdtInstanceConfig, UdtMember,
 };
 pub use quality::Quality;

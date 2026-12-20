@@ -177,6 +177,8 @@ pub struct CollectorState {
     pub southbound_writes: Arc<SouthboundWriteRouter>,
     pub driver_statuses: Arc<RwLock<BTreeMap<String, DriverStatus>>>,
     pub applied_revisions: Arc<RwLock<BTreeMap<String, AppliedSyncRevision>>>,
+    /// Unified Equipment Ontology YAML registry (`id -> *.ontology.yaml`).
+    pub ontology_types: Arc<RwLock<BTreeMap<String, String>>>,
     pub gan_tunnel_status: Arc<RwLock<Option<GanTunnelStatus>>>,
     pub gan_tunnel_statuses: Arc<RwLock<BTreeMap<String, GanTunnelStatus>>>,
     pub mqtt_bridge_status: Arc<RwLock<Option<MqttBridgeStatus>>>,
@@ -210,6 +212,7 @@ impl CollectorState {
             southbound_writes: Arc::new(SouthboundWriteRouter::new()),
             driver_statuses: Arc::new(RwLock::new(BTreeMap::new())),
             applied_revisions: Arc::new(RwLock::new(BTreeMap::new())),
+            ontology_types: Arc::new(RwLock::new(BTreeMap::new())),
             gan_tunnel_status: Arc::new(RwLock::new(None)),
             gan_tunnel_statuses: Arc::new(RwLock::new(BTreeMap::new())),
             mqtt_bridge_status: Arc::new(RwLock::new(None)),
@@ -401,6 +404,61 @@ impl CollectorState {
             .insert(rev.scope.clone(), rev);
     }
 
+    /// Snapshot all unified Equipment Ontology YAMLs (`id -> raw YAML`).
+    pub fn list_ontology_yamls(&self) -> BTreeMap<String, String> {
+        self.ontology_types.read().clone()
+    }
+
+    /// Retrieve a single unified Equipment Ontology YAML by `id`.
+    pub fn get_ontology_yaml(&self, id: &str) -> Option<String> {
+        self.ontology_types.read().get(id).cloned()
+    }
+
+    /// Upsert a validated `*.ontology.yaml`, mirror it atomically under `{state_dir}/ontology/`,
+    /// and persist `mimi-state.json`.
+    pub fn upsert_ontology_yaml(&self, id: String, raw_yaml: String) -> Option<String> {
+        let mut saved_path = None;
+        if let Some(store) = &self.state_store {
+            let ont_dir = store
+                .path()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("ontology");
+            if std::fs::create_dir_all(&ont_dir).is_ok() {
+                let target = ont_dir.join(format!("{id}.ontology.yaml"));
+                let tmp = ont_dir.join(format!("{id}.ontology.yaml.tmp"));
+                if std::fs::write(&tmp, &raw_yaml).is_ok()
+                    && std::fs::rename(&tmp, &target).is_ok()
+                {
+                    saved_path = Some(target.display().to_string());
+                }
+            }
+        }
+        self.ontology_types.write().insert(id, raw_yaml);
+        self.persist_state();
+        saved_path
+    }
+
+    /// Delete a unified Equipment Ontology YAML by `id` from memory, disk mirror, and state store.
+    pub fn delete_ontology_yaml(&self, id: &str) -> bool {
+        let existed = self.ontology_types.write().remove(id).is_some();
+        if let Some(store) = &self.state_store {
+            let target = store
+                .path()
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("ontology")
+                .join(format!("{id}.ontology.yaml"));
+            let _ = std::fs::remove_file(target);
+        }
+        if existed {
+            self.persist_state();
+        }
+        existed
+    }
+
     /// Compute live `(device_tag_count, memory_tag_count, derived_tag_count)` excluding disabled tags.
     pub fn tag_kind_counts(&self) -> (usize, usize, usize) {
         let total_tags = self.tag_engine.tag_count();
@@ -569,6 +627,7 @@ impl CollectorState {
         let applied_revisions = self.applied_revisions_snapshot();
         let drivers = self.driver_manager.list_specs();
         let scripts = self.script_manager.snapshot_persisted_scripts();
+        let ontology_types = self.list_ontology_yamls();
 
         PersistedState {
             schema_version: 1,
@@ -578,6 +637,7 @@ impl CollectorState {
             applied_revisions,
             drivers,
             scripts,
+            ontology_types,
         }
     }
 
@@ -735,12 +795,18 @@ impl CollectorState {
             .script_manager
             .restore_persisted_scripts(&persisted.scripts);
 
+        let ontology_types_restored = persisted.ontology_types.len();
+        if !persisted.ontology_types.is_empty() {
+            *self.ontology_types.write() = persisted.ontology_types;
+        }
+
         Ok(RestoreSummary {
             memory_tags_restored,
             derived_rules_restored,
             sync_scopes_restored,
             drivers_restored,
             scripts_restored,
+            ontology_types_restored,
             recovered_from_corrupt: quarantined.is_some(),
         })
     }
