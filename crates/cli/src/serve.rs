@@ -1561,7 +1561,11 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         state = state.with_config_reloader(Arc::clone(reloader) as Arc<dyn ConfigReloader>);
     }
     if let Some(reloader) = &yaml_reloader {
-        let _ = reloader.state_cell.set(state.clone());
+        // Detach config_reloader on the copy retained by YamlConfigReloader to avoid a strong
+        // CollectorState <-> YamlConfigReloader Arc reference cycle that would block clean shutdown.
+        let mut reloader_state = state.clone();
+        reloader_state.clear_config_reloader();
+        let _ = reloader.state_cell.set(reloader_state);
     }
 
     let restore_summary = state.restore_persisted_state().with_context(|| {
@@ -1958,7 +1962,6 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     for h in yaml_driver_handles.lock().await.drain(..) {
         h.abort();
     }
-    cov_bridge.abort();
     if let Some(hist) = &state.historian {
         if let Err(err) = hist.flush_sdt() {
             warn!(%err, "failed to flush Historian SDT tails during shutdown");
@@ -1967,6 +1970,10 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
             warn!(%err, "Historian WAL drain did not finish within shutdown grace window");
         }
     }
+    // Drop all TagEngine COV senders so the spawn_blocking COV bridge exits rx.recv() immediately.
+    state.tag_engine.clear_cov_sinks();
+    cov_bridge.abort();
+    let _ = tokio::time::timeout(Duration::from_millis(500), cov_bridge).await;
     Ok(())
 }
 
@@ -2642,7 +2649,9 @@ mod tests {
         });
         let state = CollectorState::new(Arc::clone(&tag_engine))
             .with_config_reloader(Arc::clone(&reloader) as Arc<dyn ConfigReloader>);
-        let _ = reloader.state_cell.set(state);
+        let mut reloader_state = state.clone();
+        reloader_state.clear_config_reloader();
+        let _ = reloader.state_cell.set(reloader_state);
 
         // Append a brand-new tag to tags.yaml and hot-reload
         let tags_file = proj_dir.join("tags.yaml");

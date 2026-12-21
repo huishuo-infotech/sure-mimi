@@ -261,6 +261,11 @@ impl CollectorState {
         self
     }
 
+    /// Detach the config reloader reference (prevents `Arc` cycles when a reloader retains a state handle).
+    pub fn clear_config_reloader(&mut self) {
+        self.config_reloader = None;
+    }
+
     /// Record the active Historian sink metadata (`memory` | `tdengine` | `questdb`) and optional
     /// sanitized target endpoint (without credentials) for observability APIs.
     pub fn with_historian_sink_meta(

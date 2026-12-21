@@ -1026,7 +1026,7 @@ tags_override:
         )
         .unwrap();
 
-        // Unified `*.ontology.yaml` carrying both OT data contract AND UI projections (symbol/drawer/detail)
+        // Unified `*.ontology.yaml` carrying both OT data contract AND UI projections (symbol/drawer/detail + 5-lang i18n)
         fs::write(
             tmp.join("ontology/vfd_fan.ontology.yaml"),
             r#"
@@ -1034,12 +1034,25 @@ apiVersion: sureaugen.ontology/v1
 kind: ObjectType
 id: vfd_fan
 name: 变频离心风机
+nameI18n:
+  en-US: VFD Centrifugal Fan
+  ja-JP: インバータ遠心ファン
+  ko-KR: 인버터 원심 팬
+  de-DE: FU-Radialventilator
 group: 工艺驱动设备
+groupI18n:
+  en-US: Process Drives
+  de-DE: Prozessantriebe
+descriptionI18n:
+  en-US: Variable frequency supply/exhaust fan
 parameters: [dbNo]
 historyTarget: st_vfd_fan
 properties:
   - key: FreqHz
     label: 变频输出频率
+    labelI18n:
+      en-US: VFD Output Frequency
+      de-DE: FU-Ausgangsfrequenz
     dataType: Float32
     unit: Hz
     sourceAddressTemplate: "sym:DB_{{dbNo}}.FreqHz"

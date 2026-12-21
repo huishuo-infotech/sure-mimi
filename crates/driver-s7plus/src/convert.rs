@@ -30,11 +30,12 @@ pub struct S7NodeAddress {
     pub scan_class: Option<String>,
 }
 
-/// Partitioned scan-class polling bucket.
+/// Partitioned scan-class subscription bucket.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanClassBucket {
     pub name: String,
     pub interval_ms: u64,
+    pub mode: Option<String>,
     pub node_ids: Vec<String>,
 }
 
@@ -771,45 +772,59 @@ pub fn partition_by_scan_class(
         return Vec::new();
     }
 
-    let fallback_interval = default_interval_ms.max(50);
+    let fallback_interval = default_interval_ms.max(10);
 
-    let default_bucket_name = scan_classes
+    let (default_bucket_name, default_bucket_mode) = scan_classes
         .iter()
         .find(|sc| u64::from(sc.interval_ms) == fallback_interval)
-        .map(|sc| sc.name.clone())
-        .unwrap_or_else(|| "default".to_string());
+        .map(|sc| (sc.name.clone(), Some(sc.mode.clone())))
+        .unwrap_or_else(|| ("default".to_string(), None));
 
-    let mut buckets: BTreeMap<(u64, String), Vec<String>> = BTreeMap::new();
+    let mut buckets: BTreeMap<(u64, String), (Option<String>, Vec<String>)> = BTreeMap::new();
 
     for node_id in node_ids {
         let requested_class = parse_s7_node_id(node_id)
             .ok()
             .and_then(|parsed| parsed.scan_class);
 
-        let (bucket_name, interval_ms) = if let Some(ref req) = requested_class {
+        let (bucket_name, interval_ms, bucket_mode) = if let Some(ref req) = requested_class {
             if let Some(sc) = scan_classes
                 .iter()
                 .find(|sc| sc.name.eq_ignore_ascii_case(req))
             {
-                (sc.name.clone(), u64::from(sc.interval_ms).max(10))
+                (
+                    sc.name.clone(),
+                    u64::from(sc.interval_ms).max(10),
+                    Some(sc.mode.clone()),
+                )
             } else {
-                (default_bucket_name.clone(), fallback_interval)
+                (
+                    default_bucket_name.clone(),
+                    fallback_interval,
+                    default_bucket_mode.clone(),
+                )
             }
         } else {
-            (default_bucket_name.clone(), fallback_interval)
+            (
+                default_bucket_name.clone(),
+                fallback_interval,
+                default_bucket_mode.clone(),
+            )
         };
 
         buckets
             .entry((interval_ms, bucket_name))
-            .or_default()
+            .or_insert_with(|| (bucket_mode, Vec::new()))
+            .1
             .push(node_id.clone());
     }
 
     buckets
         .into_iter()
-        .map(|((interval_ms, name), nodes)| ScanClassBucket {
+        .map(|((interval_ms, name), (mode, nodes))| ScanClassBucket {
             name,
             interval_ms,
+            mode,
             node_ids: nodes,
         })
         .collect()

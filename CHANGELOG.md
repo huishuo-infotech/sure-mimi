@@ -2,9 +2,19 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-21
 
 ### Added
+- **Native S7CommPlus Hardware Push Subscriptions (`suremimi-driver-s7plus`, `s7commplus-rs v0.3.0`)**:
+  - Upgraded `S7PlusDriver` to a lock-free single-owner Connection Actor over `tokio::select!` sharing one TCP/TLS/V3-CSI session across `browse`, `inspect`, `read_nodes`, `write_node`, native hardware push subscriptions (`CreateObject(CLASS_SUBSCRIPTION = 1001)` + `opcode::NOTIFICATION = 0x33`), and sub-100ms / legacy RBE polling fallback.
+  - Added `subscription_mode` (`auto` default / `native` / `poll`) and `native_max_items_per_sub` (default `500`, auto-sharding large buckets across multiple native subscriptions); lowered minimum scan-class interval floor from `50ms` to `10ms` for hybrid ultra-fast polling + native push coexistence.
+  - Hardware-verified on physical Siemens S7-1516 (`CPU 1516-3 PN/DP`, FW V02.09.04): 500-tag subscription delivery latency reduced **4.5×** (`p50 = 56.0 ms` native push vs `254.8 ms` 500-tag polling) with zero polling requests on unchanged tags.
+- **YAML-Driven Multi-Framing Industrial TCP Protocol Engine & Edge MES Bridge (`python/sdk/suremimi/tcp_protocol.py`, `@on_tcp_frame`)**:
+  - Added zero-pip-dependency YAML TCP framing & parsing engine supporting `server` and `client` roles (with auto-reconnect, connect handshake, periodic heartbeat, and active `ctx.tcp_send(...)`), 6 wire framers (`fixed_length`, `delimiter`, `stx_etx`, `length_prefixed` binary/ASCII, `header_body`, `raw_chunk`), 5 declarative parsers (`fixed_fields` with nested `group` + binary structs + `dispatch_field`/`variants`, `delimited_fields`, `regex`, `json`, `raw`), and symmetric `response` reply encoding.
+  - Wired `@on_tcp_frame` into both standalone `MimiScriptRuntime` and SureMimi's managed Python sidecar (`worker.py`) with clean port release on script hot-reload and auto-provisioned `status_tag` observability.
+  - Added complete zero-external-DB sample project [`examples/tcp-mes-bridge/`](examples/tcp-mes-bridge/) (`tcp_protocols.yaml`, `mes_bridge.py` with local `sqlite3` WAL offline outbox replay, and runnable `mock_mes_and_plc_demo.py`).
+- **Headless Unified Equipment Ontology (`*.ontology.yaml`) UDT Derivation**:
+  - Added `ontology/*.ontology.yaml` (`sureaugen.ontology/v1`) parsing, `instances.yaml` `ontology_type:` alias, and `/api/v1/ontology` + `/instantiate` OT contract endpoints (automatically stripping UI projections `symbol`/`drawer`/`detail`/`links` and forward-compatible with 5-language `i18n` fields).
 - **Historian External TSDB Read Queries, Downsampling & ClickHouse Sink**:
   - Implemented async `HistorySink::query_history` across **TDengine v3** (narrow & wide super-tables), **QuestDB** (`/exec`), **InfluxDB v2** (Flux) / **v3** (`query_sql`), and **ClickHouse** (`JSONEachRow`), wired through `CachedHistorySink::query_with_source` with transparent offline fallback to the bounded local memory cache.
   - Added server-side **LTTB**, **`bucket_avg`**, and **`bucket_min_max`** downsampling (`?downsample=lttb|bucket_avg|bucket_min_max&bucketMs=...`) on `GET /api/v1/historian/query`.
@@ -31,6 +41,8 @@ All notable changes to **SureMimi (烁耳)** are documented in this file.
 - **Starter Project Upgrades**: Added `runtime.yaml` and `profiles/{dev,prod,line-b}.yaml` to `examples/starter-line/` and `suremimi init`.
 
 ### Fixed
+- **Graceful SIGTERM Shutdown (`CollectorState` ↔ `YamlConfigReloader` `Arc` Cycle)**: Cleared config reloader back-reference and `TagEngine` COV sinks during shutdown plus `Drop` abort on `S7PlusDriver`, reducing SIGTERM exit time from hang to ~180 ms.
+- **Siemens S7-1500 OPC UA Write Compatibility (`suremimi-driver-opcua`)**: Send value-only `DataValue` (no status/timestamps, fixing `BadWriteNotSupported` on Siemens OPC UA servers) and added batched `(DataType, Value)` probe with `write_type_cache` to resolve vendor-custom `ns=3` `WORD/BYTE/DWORD` subtypes cleanly (fixing `BadTypeMismatch`).
 - **`resolve_python_sdk_dir` Ancestor Traversal**: Walk up both executable and working-directory ancestors so `cargo test --workspace` resolves `python/sdk` reliably on GitHub Actions Linux runners and nested crate directories.
 
 ## [0.1.0] - 2026-12-20

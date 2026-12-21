@@ -8,7 +8,9 @@ pub mod config;
 pub mod convert;
 pub mod driver;
 
-pub use config::{default_scan_classes, S7PlusConfig, S7TlsMode, S7TransportMode};
+pub use config::{
+    default_scan_classes, S7PlusConfig, S7SubscriptionMode, S7TlsMode, S7TransportMode,
+};
 pub use convert::{
     chunk_by_limit, json_to_pvalue, json_to_s7_tag_value, parse_area_node_id,
     parse_datablock_node_id, parse_s7_node_id, partition_by_scan_class, pvalue_to_json,

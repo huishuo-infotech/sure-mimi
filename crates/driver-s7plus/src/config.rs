@@ -21,26 +21,45 @@ pub const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 5_000;
 pub const DEFAULT_IO_TIMEOUT_MS: u64 = 15_000;
 pub const DEFAULT_MAX_RECONNECT_BACKOFF_MS: u64 = 30_000;
 
-/// Default multi-tier scan classes for S7-1200/S7-1500 polling.
+/// Default multi-tier scan classes for S7-1200/S7-1500 subscriptions.
 pub fn default_scan_classes() -> Vec<ScanClassConfig> {
     vec![
         ScanClassConfig {
             name: "fast".to_string(),
             interval_ms: 100,
-            mode: "poll_rbe".to_string(),
+            mode: "auto".to_string(),
         },
         ScanClassConfig {
             name: "medium".to_string(),
             interval_ms: 500,
-            mode: "poll_rbe".to_string(),
+            mode: "auto".to_string(),
         },
         ScanClassConfig {
             name: "slow".to_string(),
             interval_ms: 2_000,
-            mode: "poll_rbe".to_string(),
+            mode: "auto".to_string(),
         },
     ]
 }
+
+/// Subscription strategy for S7CommPlus data change delivery.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum S7SubscriptionMode {
+    /// Automatically prefer native S7CommPlus hardware push (`CreateObject(CLASS_SUBSCRIPTION)`,
+    /// `RouteMode = 0x20`, `CreditLimit = -1`). Falls back to RBE polling if the PLC reports
+    /// `subscriptions_max == 0` or rejects a requested sub-100ms cycle time (allowing sub-100ms
+    /// scan classes to still achieve ~25ms polling RTT on S7-1500 FW V2.9).
+    #[default]
+    Auto,
+    /// Require native S7CommPlus hardware push. If the PLC rejects a requested `cycle_time_ms < 100`,
+    /// automatically clamps and retries at the PLC's `100ms` hardware floor.
+    Native,
+    /// Force classic client-side RBE polling (`GetMultiVariables`).
+    Poll,
+}
+
+pub const DEFAULT_NATIVE_MAX_ITEMS_PER_SUB: usize = 500;
 
 /// Transport security mode persisted in [`S7PlusConfig`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +133,14 @@ pub struct S7PlusConfig {
     pub session_key_fingerprint: Option<String>,
     #[serde(default)]
     pub max_request_bytes: usize,
+    #[serde(default)]
+    pub subscription_mode: S7SubscriptionMode,
+    #[serde(default = "default_native_max_items_per_sub")]
+    pub native_max_items_per_sub: usize,
+}
+
+fn default_native_max_items_per_sub() -> usize {
+    DEFAULT_NATIVE_MAX_ITEMS_PER_SUB
 }
 
 impl Default for S7PlusConfig {
@@ -133,6 +160,8 @@ impl Default for S7PlusConfig {
             password: None,
             session_key_fingerprint: None,
             max_request_bytes: 0,
+            subscription_mode: S7SubscriptionMode::default(),
+            native_max_items_per_sub: DEFAULT_NATIVE_MAX_ITEMS_PER_SUB,
         }
     }
 }
@@ -387,6 +416,34 @@ impl S7PlusConfig {
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
 
+        let subscription_mode = match cfg
+            .extra
+            .get("subscription_mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            None => S7SubscriptionMode::Auto,
+            Some(ref s) if s.is_empty() || s == "auto" => S7SubscriptionMode::Auto,
+            Some(ref s) if matches!(s.as_str(), "native" | "push" | "hardware" | "subscription") => {
+                S7SubscriptionMode::Native
+            }
+            Some(ref s) if matches!(s.as_str(), "poll" | "poll_rbe" | "polling") => {
+                S7SubscriptionMode::Poll
+            }
+            Some(other) => {
+                return Err(DriverError::InvalidConfig(format!(
+                    "invalid S7CommPlus `subscription_mode` `{other}` (expected auto | native | poll)"
+                )));
+            }
+        };
+
+        let native_max_items_per_sub = cfg
+            .extra
+            .get("native_max_items_per_sub")
+            .and_then(|v| v.as_u64())
+            .map(|n| (n as usize).clamp(1, 2000))
+            .unwrap_or(DEFAULT_NATIVE_MAX_ITEMS_PER_SUB);
+
         Ok(Self {
             host,
             port,
@@ -402,6 +459,8 @@ impl S7PlusConfig {
             password,
             session_key_fingerprint,
             max_request_bytes,
+            subscription_mode,
+            native_max_items_per_sub,
         })
     }
 
@@ -617,5 +676,41 @@ mod tests {
             "s7plus://10.0.0.1:99999",
         );
         assert!(S7PlusConfig::from_endpoint_config(&ep2).is_err());
+
+        let mut ep3 = DriverEndpointConfig::new(
+            "plc",
+            "BadSubMode",
+            ProtocolKind::S7CommPlus,
+            "s7plus://10.0.0.1:102",
+        );
+        ep3.extra
+            .insert("subscription_mode".into(), serde_json::json!("bogus"));
+        assert!(S7PlusConfig::from_endpoint_config(&ep3).is_err());
+    }
+
+    #[test]
+    fn parses_subscription_modes_and_native_chunk_limit() {
+        let mut ep = DriverEndpointConfig::new(
+            "plc",
+            "S7-1516",
+            ProtocolKind::S7CommPlus,
+            "s7plus://10.10.10.25",
+        );
+        let def = S7PlusConfig::from_endpoint_config(&ep).unwrap();
+        assert_eq!(def.subscription_mode, S7SubscriptionMode::Auto);
+        assert_eq!(def.native_max_items_per_sub, DEFAULT_NATIVE_MAX_ITEMS_PER_SUB);
+
+        ep.extra
+            .insert("subscription_mode".into(), serde_json::json!("native"));
+        ep.extra
+            .insert("native_max_items_per_sub".into(), serde_json::json!(250));
+        let native = S7PlusConfig::from_endpoint_config(&ep).unwrap();
+        assert_eq!(native.subscription_mode, S7SubscriptionMode::Native);
+        assert_eq!(native.native_max_items_per_sub, 250);
+
+        ep.extra
+            .insert("subscription_mode".into(), serde_json::json!("poll_rbe"));
+        let poll = S7PlusConfig::from_endpoint_config(&ep).unwrap();
+        assert_eq!(poll.subscription_mode, S7SubscriptionMode::Poll);
     }
 }

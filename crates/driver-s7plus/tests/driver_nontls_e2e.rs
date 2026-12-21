@@ -5,7 +5,7 @@
 
 use bytes::{BufMut, BytesMut};
 use s7commplus_rs::codec::{
-    encode_single_frame, encode_u32_vlq, PObject, PValue, StructValue,
+    encode_single_frame, encode_u32_vlq, encode_u64_vlq, PObject, PValue, StructValue,
 };
 use s7commplus_rs::consts::{
     datatype, datatype_flags, element_id, function_code, ids, opcode, protocol_version,
@@ -14,6 +14,7 @@ use s7commplus_rs::consts::{
 use s7commplus_rs::keyed::{hmac_sha256, seal_v3_payload};
 use s7commplus_rs::session_key;
 use s7commplus_rs::transport::wrap_cotp_dt;
+use s7commplus_rs::NotificationPdu;
 use suremimi_driver_s7plus::S7PlusDriver;
 use suremimi_driver_sdk::{DriverEndpointConfig, IndustrialDriver, NodeClass, ProtocolKind};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -332,5 +333,220 @@ async fn driver_auto_tls_fallback_to_nontls_browse_read_write_and_inspect() {
     );
 
     driver.disconnect().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn driver_native_push_subscription_and_interleaved_read_on_actor() {
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    const SUB_OBJ_ID: u32 = 0x7000_0779;
+
+    let server = tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let _cr = read_tpkt(&mut s).await;
+        send_cotp_cc(&mut s).await;
+
+        // 1. CreateObject (NullServerSession)
+        let (_, req) = recv_s7_frame(&mut s).await;
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let mut co = BytesMut::new();
+        resp_hdr(&mut co, function_code::CREATE_OBJECT, seq);
+        co.put_u8(0);
+        co.put_u8(2);
+        encode_u32_vlq(&mut co, SESSION_ID);
+        encode_u32_vlq(&mut co, SESSION_ID2);
+        let mut obj = PObject::new(SESSION_ID, ids::CLASS_SERVER_SESSION, 0);
+        let mut vs = StructValue::new(0x013A);
+        vs.push(
+            ids::LID_SESSION_VERSION_SYSTEM_PAOM_STRING,
+            PValue::WString("1;6ES7 516-3AN02-0AB0;V2.9".into()),
+        );
+        obj.add_attribute(
+            ids::SERVER_SESSION_VERSION,
+            PValue::Struct {
+                flags: 0,
+                value: vs,
+            },
+        );
+        obj.encode(&mut co);
+        send_s7_plain(&mut s, protocol_version::V1, &co).await;
+
+        // 2. SessionSetup
+        let (_, req) = recv_s7_frame(&mut s).await;
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let mut ok = BytesMut::new();
+        resp_hdr(&mut ok, function_code::SET_MULTI_VARIABLES, seq);
+        ok.put_u8(0);
+        ok.put_u8(0);
+        send_s7_plain(&mut s, protocol_version::V2, &ok).await;
+
+        // 3. SystemLimits (subscriptions_max = 500)
+        let (_, req) = recv_s7_frame(&mut s).await;
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let mut lim = BytesMut::new();
+        resp_hdr(&mut lim, function_code::GET_MULTI_VARIABLES, seq);
+        lim.put_u8(0);
+        for (i, v) in [100i32, 100, 500, 8000, 1_048_576].iter().enumerate() {
+            encode_u32_vlq(&mut lim, (i + 1) as u32);
+            PValue::DInt(*v).encode(&mut lim);
+        }
+        lim.put_u8(0);
+        lim.put_u8(0);
+        send_s7_plain(&mut s, protocol_version::V1, &lim).await;
+
+        // 4. Initial explore_datablocks
+        let (_, req) = recv_s7_frame(&mut s).await;
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let mut dbs = BytesMut::new();
+        resp_hdr(&mut dbs, function_code::EXPLORE, seq);
+        dbs.put_u8(0);
+        dbs.put_u32(ids::NATIVE_OBJECTS_THE_PLC_PROGRAM_RID);
+        PObject::new(
+            ids::NATIVE_OBJECTS_THE_PLC_PROGRAM_RID,
+            ids::PLC_PROGRAM_CLASS_RID,
+            0,
+        )
+        .encode(&mut dbs);
+        send_s7_plain(&mut s, protocol_version::V1, &dbs).await;
+
+        // 5. CreateObject (CLASS_SUBSCRIPTION = 1001)
+        let (_, req) = recv_s7_frame(&mut s).await;
+        assert_eq!(
+            u16::from_be_bytes([req[3], req[4]]),
+            function_code::CREATE_OBJECT
+        );
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let mut sub_res = BytesMut::new();
+        resp_hdr(&mut sub_res, function_code::CREATE_OBJECT, seq);
+        encode_u64_vlq(&mut sub_res, 0);
+        sub_res.put_u8(1);
+        encode_u32_vlq(&mut sub_res, SUB_OBJ_ID);
+        send_s7_plain(&mut s, protocol_version::V1, &sub_res).await;
+
+        // Immediately push initial notification
+        let n1 = NotificationPdu {
+            protocol_version: protocol_version::V1,
+            subscription_object_id: SUB_OBJ_ID,
+            unknown2: 0,
+            unknown3: 0,
+            unknown4: 0,
+            credit_tick: 0,
+            sequence_number: 1,
+            timestamp_us: Some(1_325_381_789_513_922), // unsynced bench PLC clock -> falls back to local edge time
+            change_counter: 1,
+            values: vec![(1, PValue::DInt(111))],
+            item_errors: Vec::new(),
+            alarm_objects: Vec::new(),
+        };
+        let mut n1_buf = BytesMut::new();
+        n1.encode(&mut n1_buf);
+        send_s7_plain(&mut s, protocol_version::V1, &n1_buf).await;
+
+        // 6. Serve an interleaved active read while native push is active, then push change #2!
+        let (_, req) = recv_s7_frame(&mut s).await;
+        assert_eq!(
+            u16::from_be_bytes([req[3], req[4]]),
+            function_code::GET_MULTI_VARIABLES
+        );
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let mut rd = BytesMut::new();
+        resp_hdr(&mut rd, function_code::GET_MULTI_VARIABLES, seq);
+        rd.put_u8(0);
+        encode_u32_vlq(&mut rd, 1);
+        PValue::DInt(222).encode(&mut rd);
+        rd.put_u8(0);
+        rd.put_u8(0);
+        send_s7_plain(&mut s, protocol_version::V1, &rd).await;
+
+        let n2 = NotificationPdu {
+            protocol_version: protocol_version::V1,
+            subscription_object_id: SUB_OBJ_ID,
+            unknown2: 0,
+            unknown3: 0,
+            unknown4: 0,
+            credit_tick: 0,
+            sequence_number: 2,
+            timestamp_us: None,
+            change_counter: 1,
+            values: vec![(1, PValue::DInt(333))],
+            item_errors: Vec::new(),
+            alarm_objects: Vec::new(),
+        };
+        let mut n2_buf = BytesMut::new();
+        n2.encode(&mut n2_buf);
+        send_s7_plain(&mut s, protocol_version::V1, &n2_buf).await;
+
+        // 7. Disconnect cleans up subscription object first, then session object
+        let (_, req) = recv_s7_frame(&mut s).await;
+        assert_eq!(
+            u16::from_be_bytes([req[3], req[4]]),
+            function_code::DELETE_OBJECT
+        );
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let del_id = u32::from_be_bytes([req[14], req[15], req[16], req[17]]);
+        assert_eq!(del_id, SUB_OBJ_ID);
+        let mut del_ok = BytesMut::new();
+        resp_hdr(&mut del_ok, function_code::DELETE_OBJECT, seq);
+        encode_u64_vlq(&mut del_ok, 0);
+        del_ok.put_u32(SUB_OBJ_ID);
+        send_s7_plain(&mut s, protocol_version::V1, &del_ok).await;
+
+        let (_, req) = recv_s7_frame(&mut s).await;
+        assert_eq!(
+            u16::from_be_bytes([req[3], req[4]]),
+            function_code::DELETE_OBJECT
+        );
+        let seq = u16::from_be_bytes([req[7], req[8]]);
+        let mut del_sess = BytesMut::new();
+        resp_hdr(&mut del_sess, function_code::DELETE_OBJECT, seq);
+        encode_u64_vlq(&mut del_sess, 0);
+        del_sess.put_u32(SESSION_ID);
+        send_s7_plain(&mut s, protocol_version::V1, &del_sess).await;
+    });
+
+    let mut ep = DriverEndpointConfig::new(
+        "s7-native-mock",
+        "Mock Native Push PLC",
+        ProtocolKind::S7CommPlus,
+        format!("s7plus://127.0.0.1:{port}"),
+    );
+    ep.extra.insert("tls".into(), serde_json::json!(false));
+    ep.extra
+        .insert("subscription_mode".into(), serde_json::json!("auto"));
+
+    let mut driver = S7PlusDriver::new(ep).unwrap();
+    driver.connect().await.unwrap();
+
+    let mut rx = driver
+        .subscribe(&["db:1:lid:10".to_string()], 100)
+        .await
+        .unwrap();
+    assert_eq!(driver.active_native_subscriptions(), 1);
+
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev1.value, serde_json::json!(111));
+    assert!(ev1.to_quality().is_good());
+    // Unsynced 2012 PLC timestamp must fall back to current edge time
+    assert_eq!(ev1.source_timestamp_ms, ev1.server_timestamp_ms);
+
+    // Interleaved active read on the same connection
+    let rd = driver.read_nodes(&["db:1:lid:10".to_string()]).await.unwrap();
+    assert_eq!(rd[0].value, serde_json::json!(222));
+
+    // Async push #2 arrives instantaneously via actor select!
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev2.value, serde_json::json!(333));
+
+    driver.disconnect().await.unwrap();
+    assert_eq!(driver.active_native_subscriptions(), 0);
     server.await.unwrap();
 }

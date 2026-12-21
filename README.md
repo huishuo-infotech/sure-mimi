@@ -20,7 +20,7 @@
   Southbound OT Protocols (Pure Rust, R/W + Hot Reload)
   ┌────────────────┬───────────────────────┬─────────────────┬────────────────┐
   │    OPC UA      │  Siemens S7CommPlus   │ Modbus TCP/RTU  │  1M Simulator  │
-  │  (async-opcua) │  (s7commplus-rs v0.2) │ (Coalesced R/W) │  (bench-1m)    │
+  │  (async-opcua) │  (s7commplus-rs v0.3) │ (Coalesced R/W) │  (bench-1m)    │
   └───────┬────────┴───────────┬───────────┴────────┬────────┴────────┬───────┘
           └────────────────────┴──────────┬─────────┴─────────────────┘
                                           ▼
@@ -46,13 +46,14 @@
 - **GitOps Declarative YAML ↔ SQLite Config + Multi-Profile Overlays + Live Hot-Reload**：通过 `project.yaml`、`runtime.yaml`、`profiles/<name>.yaml`、`devices.yaml`、`udts.yaml`、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）一站声明运行参数、设备点位表与环境差异；支持 `${ENV:-default}` 安全占位符与 `--profile prod,line-b` 顺序叠加覆写，支持 **`POST /api/v1/config/reload` 与 Unix `SIGHUP` 原子校验并免重启热重载**。
 - **Pure-Rust Multi-Protocol Southbound Drivers（支持物理写回与 API 热重载）**：
   - **OPC UA (`opcua`)**：泛用第一主力驱动（基于 `async-opcua`），支持 RBE 订阅、安全策略与双向读写。
-  - **Siemens S7CommPlus (`s7plus`)**：基于辉烁独立开源的纯 Rust 协议栈 [`s7commplus-rs`](https://github.com/huishuo-infotech/s7commplus-rs) v0.2.0（零 OpenSSL/C 依赖），支持 S7-1200 / S7-1500 / PLCSIM 的 **TLS 1.3/1.2 (`rustls`)**、**Non-TLS V3 CSI SessionKey**、**Plain V1**、**Auto 自动回退**、密码/UMAC 认证、在线全局符号寻址与经典 DB 字节访问。
+  - **Siemens S7CommPlus (`s7plus`)**：基于辉烁独立开源的纯 Rust 协议栈 [`s7commplus-rs`](https://github.com/huishuo-infotech/s7commplus-rs) v0.3.0（零 OpenSSL/C 依赖），支持 S7-1200 / S7-1500 / PLCSIM 的 **TLS 1.3/1.2 (`rustls`)**、**Non-TLS V3 CSI SessionKey**、**Plain V1**、**Auto 自动回退**、密码/UMAC 认证、**原生硬件推送订阅（`CLASS_SUBSCRIPTION = 1001` / `0x33 Notification` + `auto/native/poll` 混合模式，500 点订阅延迟较轮询降低 4.5×）**、在线全局符号寻址与经典 DB 字节访问。
   - **Modbus TCP / RTU-over-TCP / RTU Serial (`modbus`)**：连续寄存器自动合并读计划、大端/字序反转浮点编解码、线圈/寄存器写通，以及零 C 依赖纯 Rust CRC-16 RTU 帧（`modbus+rtu-tcp://` 串口服务器 & Unix `modbus+rtu:///dev/tty...`）。
 - **6-Stage Secondary Tag / Derived Pipeline（监控点二次配置）**：
   - 无需重启驱动即可热挂载派生规则：`json_path`（JSON 字段/数组提取）→ `bit_index`（PLC 状态字按位拆包）→ `value_map`（状态码转工程文本）→ Rhai 表达式 / 线性 `scale * x + offset` → `clamp` 限幅 → `round_decimals` 小数保留 → `deadband` 死区过滤。
   - 支持 `/api/v1/derived-tags/preview` 零副作用试算、省略 `target_path` 的原位元数据覆盖，以及强制 **DAG 环路检测**。
-- **Zero-Dependency Python 3.12 Scripting Engine（零外部依赖 Python 二开）**：
+- **Zero-Dependency Python 3.12 Scripting & YAML TCP Bridge Engine（零外部依赖 Python 二开与多形态 TCP 桥接）**：
   - 既可通过 `POST /api/v1/scripts` 托管运行（内置跨平台 Sidecar Worker、沙箱 `dry-run`、触发深度与源头防环、独立故障隔离与日志追踪），也可作为独立外部脚本运行（仅依赖 Python 3.11+ 标准库，离线工控机开箱即用）。
+  - 内置 **`@on_tcp_frame` YAML 驱动多形态 TCP 协议引擎**（`server` / `client` 双角色，`fixed_length` / `delimiter` / `stx_etx` / `length_prefixed` / `header_body` / `raw_chunk` 6 种拆帧 + `fixed_fields` / `delimited_fields` / `regex` / `json` / `raw` 结构化报文对象与对称回包），可直接以单体轻量化脚本完成 PLC/扫码枪/拧紧枪 TCP 报文与外部 MES HTTP API 的边缘交接及本地 SQLite 断网补传（见 [`examples/tcp-mes-bridge/`](examples/tcp-mes-bridge/)）。
 - **Edge Historian（SDT 压缩 + 磁盘配额 CRC32 WAL + 四大时序库读写与 LTTB/时间桶降采样）**：
   - 断网本地分段 CRC32 WAL 持久化零丢数，支持 `wal_max_total_bytes`（默认 1 GiB）总磁盘配额 FIFO 最老段环形淘汰（永不撑爆工控机磁盘）；开箱适配 **TDengine v3（多超级表窄表+UDT 宽表+分库路由）**、**QuestDB（HTTP/TCP ILP）**、**InfluxDB v2 & v3** 与 **ClickHouse（自动 MergeTree DDL + `JSONEachRow`）**，且 `/api/v1/historian/query` 全面打通外部时序库直查（离线自动降级内存缓存）与服务端 **LTTB / `bucket_avg` / `bucket_min_max`** 降采样。
 - **Standard Northbound Interfaces & OT Security Guardrails**：
@@ -182,6 +183,7 @@ async def calc_zone_delta(ctx: TagContext, event: TagEvent) -> None:
 - **[`docs/ai-yaml-config-guide.md`](docs/ai-yaml-config-guide.md)** — Complete serde-verified YAML schema manual for AI agents & engineers (`project.yaml`, `devices.yaml`, `udts.yaml`, `instances.yaml`, `tags.yaml`, OPC UA / S7Plus / Modbus address formats, 6-stage derived rules, Python SDK contract, and anti-hallucination checklist)
 - **[`llms.txt`](llms.txt)** — Standard AI agent repository index
 - **[`examples/starter-line/`](examples/starter-line/)** — Validated starter YAML project + Python analytics script
+- **[`examples/tcp-mes-bridge/`](examples/tcp-mes-bridge/)** — YAML-driven multi-framing TCP (`server`/`client`) <-> Customer MES HTTP API edge bridge sample (with local SQLite offline replay, zero external DB)
 - **[`SECURITY.md`](SECURITY.md)** — Industrial OT deployment safety guidelines
 - **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Development workflow & PR checklist
 - **[`CHANGELOG.md`](CHANGELOG.md)** — Release history
@@ -199,7 +201,8 @@ sure-mimi/
 ├── docs/
 │   └── ai-yaml-config-guide.md # AI-ready YAML configuration & Python scripting manual
 ├── examples/
-│   └── starter-line/          # Validated declarative YAML project + analytics.py
+│   ├── starter-line/          # Validated declarative YAML project + analytics.py
+│   └── tcp-mes-bridge/        # YAML-driven multi-protocol TCP <-> MES API bridge sample
 ├── crates/
 │   ├── core-types/            # 24B hot slots, Quality codes, YAML/SQLite serde schemas
 │   ├── tag-engine/            # 64-shard SoA million-tag TagEngine, UDT expander & Rhai expressions

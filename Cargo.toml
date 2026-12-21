@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"
@@ -36,7 +36,7 @@ suremimi-historian = { path = "crates/historian" }
 suremimi-collector-server = { path = "crates/collector-server" }
 
 # Standalone open-source Huishuo crates
-s7commplus-rs = { git = "https://github.com/huishuo-infotech/s7commplus-rs.git", tag = "v0.2.0" }
+s7commplus-rs = { git = "https://github.com/huishuo-infotech/s7commplus-rs.git", tag = "v0.3.0" }
 
 # Async traits, protocols & HTTP
 async-trait = "0.1"

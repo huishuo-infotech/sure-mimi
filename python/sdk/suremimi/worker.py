@@ -45,10 +45,17 @@ from .runtime import (
     TagEvent,
     _ScheduledBinding,
     _TagChangeBinding,
+    _TcpBinding,
     _invoke_transform_callable,
     _parse_cron_interval_seconds,
     is_good_quality,
     matches_edge,
+)
+from .tcp_protocol import (
+    TcpChannelConfig,
+    TcpChannelRunner,
+    TelegramMessage,
+    encode_handler_reply,
 )
 from .ws_client import OPCODE_BINARY, OPCODE_TEXT, AsyncWsClient
 
@@ -141,6 +148,7 @@ class CompiledScriptArtifacts:
     derived_tags: list[DerivedTagSpec]
     tag_bindings: list[_TagChangeBinding]
     scheduled_bindings: list[_ScheduledBinding]
+    tcp_bindings: list[_TcpBinding]
     startup_handlers: list[LifecycleHandler]
     shutdown_handlers: list[LifecycleHandler]
     trigger_summary: str
@@ -199,6 +207,7 @@ def compile_script_artifacts(
     derived_tags: list[DerivedTagSpec] = []
     tag_bindings: list[_TagChangeBinding] = []
     scheduled_bindings: list[_ScheduledBinding] = []
+    tcp_bindings: list[_TcpBinding] = []
     startup_handlers: list[LifecycleHandler] = []
     shutdown_handlers: list[LifecycleHandler] = []
 
@@ -287,6 +296,10 @@ def compile_script_artifacts(
                 )
             )
 
+        tcp_cfgs: list[TcpChannelConfig] = getattr(obj, "__suremimi_tcp_bindings__", [])
+        for tcfg in tcp_cfgs:
+            tcp_bindings.append(_TcpBinding(config=tcfg, handler=obj))
+
         if getattr(obj, "__suremimi_on_startup__", False):
             startup_handlers.append(obj)
         if getattr(obj, "__suremimi_on_shutdown__", False):
@@ -332,6 +345,10 @@ def compile_script_artifacts(
         label = sb.cron if sb.cron else f"{sb.interval_seconds:g}s"
         summary_parts.append(f"schedule({label})")
 
+    for tb in tcp_bindings:
+        c = tb.config
+        summary_parts.append(f"on_tcp_frame({c.name} {c.role} {c.host}:{c.port} {c.framing.mode})")
+
     declared_memory_tags = sorted({m.path for m in memory_tags})
     declared_derived_tags = [
         {"sources": list(d.sources), "target": d.target}
@@ -346,6 +363,7 @@ def compile_script_artifacts(
         derived_tags=derived_tags,
         tag_bindings=tag_bindings,
         scheduled_bindings=scheduled_bindings,
+        tcp_bindings=tcp_bindings,
         startup_handlers=startup_handlers,
         shutdown_handlers=shutdown_handlers,
         trigger_summary=trigger_summary,
@@ -679,6 +697,7 @@ class HostedScriptInstance:
         self._last_telemetry_sent: float = 0.0
 
         self.script_state: dict[str, Any] = {}
+        self._tcp_runners: dict[str, TcpChannelRunner] = {}
         self.base_ctx = MimiTagContext(
             client,
             cache=shared_values,
@@ -688,6 +707,7 @@ class HostedScriptInstance:
             trigger_depth=1,
             ws_active=True,
             subscribe_all=True,
+            tcp_runners=self._tcp_runners,
         )
 
         self.artifacts: CompiledScriptArtifacts | None = None
@@ -810,6 +830,39 @@ class HostedScriptInstance:
                 )
             )
 
+        # Start YAML-driven @on_tcp_frame channels (server/client)
+        self._tcp_runners.clear()
+        for tbinding in artifacts.tcp_bindings:
+            cfg = tbinding.config
+
+            async def _run_tcp_frame(
+                msg: TelegramMessage,
+                _binding: _TcpBinding = tbinding,
+            ) -> bytes | None:
+                return await self._execute_tcp_handler(_binding, msg)
+
+            async def _on_tcp_status(
+                online: bool,
+                detail: str,
+                _cfg: TcpChannelConfig = cfg,
+            ) -> None:
+                if _cfg.status_tag and not self._stopped:
+                    try:
+                        await self.base_ctx.set_memory(_cfg.status_tag, bool(online))
+                    except Exception:
+                        pass
+
+            runner = TcpChannelRunner(
+                cfg,
+                _run_tcp_frame,
+                on_status=_on_tcp_status,
+                on_error=lambda err, _name=cfg.name: self._emit_log(
+                    self.script_id, "WARN", f"[tcp:{_name}] {err}"
+                ),
+            )
+            await runner.start()
+            self._tcp_runners[cfg.name] = runner
+
         # Start @schedule tasks
         self._scheduler_tasks = [
             asyncio.create_task(self._run_scheduler(sb))
@@ -862,6 +915,38 @@ class HostedScriptInstance:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             self._record_success(elapsed_ms)
 
+    async def _execute_tcp_handler(
+        self,
+        binding: _TcpBinding,
+        msg: TelegramMessage,
+    ) -> bytes | None:
+        t0 = time.perf_counter()
+        try:
+            res = binding.handler(self.base_ctx, msg)
+            if inspect.isawaitable(res):
+                res = await asyncio.wait_for(res, timeout=self.timeout_ms / 1000.0)
+            wire = encode_handler_reply(binding.config, msg, res)
+        except asyncio.TimeoutError:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            err = (
+                f"script `{self.script_id}` TCP handler `{binding.config.name}` "
+                f"timed out after {self.timeout_ms}ms"
+            )
+            self._record_error(elapsed_ms, err, err)
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            tb = traceback.format_exc().strip()
+            last_line = tb.splitlines()[-1] if tb else "tcp handler error"
+            self._record_error(elapsed_ms, last_line, tb)
+            return None
+        else:
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            self._record_success(elapsed_ms)
+            return wire
+
     async def _run_scheduler(self, binding: _ScheduledBinding) -> None:
         while not self._stopped:
             try:
@@ -896,6 +981,10 @@ class HostedScriptInstance:
 
     async def stop(self) -> None:
         self._stopped = True
+        for runner in list(self._tcp_runners.values()):
+            await runner.stop()
+        self._tcp_runners.clear()
+
         for task in self._scheduler_tasks:
             if not task.done():
                 task.cancel()

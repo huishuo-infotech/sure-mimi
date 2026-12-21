@@ -255,6 +255,11 @@ impl TagEngine {
         self.cov_sinks.write().push(tx);
     }
 
+    /// Detach and drop all registered COV subscribers (unblocks background COV bridge threads on shutdown).
+    pub fn clear_cov_sinks(&self) {
+        self.cov_sinks.write().clear();
+    }
+
     /// Total number of registered tags.
     pub fn tag_count(&self) -> usize {
         self.arena.read().len()

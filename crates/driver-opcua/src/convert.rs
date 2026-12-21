@@ -199,6 +199,31 @@ pub fn status_code_to_quality(status: StatusCode) -> Quality {
     opcua_status_code_to_quality(status.bits())
 }
 
+/// Infer the built-in namespace-0 OPC UA `DataType` [`NodeId`] from a live [`Variant`] sample.
+///
+/// Needed for PLC OPC UA servers (such as Siemens S7-1500/1200) whose `AttributeId::DataType`
+/// uses vendor-specific subtypes (`ns=3;i=3003` for `WORD`, `ns=3;i=3002` for `BYTE`, etc.)
+/// while encoding values on the wire as standard built-in scalar variants (`UInt16`, `Byte`, ...).
+pub fn variant_to_builtin_data_type_node_id(variant: &Variant) -> Option<NodeId> {
+    let dt = match variant {
+        Variant::Boolean(_) => DataTypeId::Boolean,
+        Variant::SByte(_) => DataTypeId::SByte,
+        Variant::Byte(_) => DataTypeId::Byte,
+        Variant::Int16(_) => DataTypeId::Int16,
+        Variant::UInt16(_) => DataTypeId::UInt16,
+        Variant::Int32(_) => DataTypeId::Int32,
+        Variant::UInt32(_) => DataTypeId::UInt32,
+        Variant::Int64(_) => DataTypeId::Int64,
+        Variant::UInt64(_) => DataTypeId::UInt64,
+        Variant::Float(_) => DataTypeId::Float,
+        Variant::Double(_) => DataTypeId::Double,
+        Variant::String(_) => DataTypeId::String,
+        Variant::DateTime(_) => DataTypeId::DateTime,
+        _ => return None,
+    };
+    Some(NodeId::from(dt))
+}
+
 /// Convert a JSON [`Value`] into a typed OPC UA [`Variant`], honoring the node's target
 /// `DataType` NodeId when known.
 pub fn json_to_variant(

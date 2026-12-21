@@ -20,6 +20,13 @@ from typing import Any, Awaitable, Callable, Iterable, Literal, Mapping, Protoco
 
 from .binary_proto import DecodedTagDelta
 from .client import MimiClient
+from .tcp_protocol import (
+    TcpChannelConfig,
+    TcpChannelRunner,
+    TelegramMessage,
+    encode_handler_reply,
+    resolve_tcp_channel_config,
+)
 
 EdgeMode = Literal["any", "rising", "falling"]
 QualityFilter = Literal["good_only", "any"]
@@ -110,10 +117,19 @@ class TagContext(Protocol):
         to_ms: int | None = None,
         limit: int = 500,
     ) -> Any: ...
+    async def tcp_send(
+        self,
+        channel: str,
+        payload: bytes | str | Mapping[str, Any],
+        *,
+        peer: str | None = None,
+        template: str | None = None,
+    ) -> int: ...
 
 
 TagChangeHandler = Callable[[TagContext, TagEvent], Awaitable[None]]
 ScheduledHandler = Callable[[TagContext], Awaitable[None]]
+TcpFrameHandler = Callable[[TagContext, TelegramMessage], Any]
 LifecycleHandler = Callable[[TagContext], Any]
 DerivedTransform = Callable[..., Any]
 Handler = TagChangeHandler
@@ -216,6 +232,12 @@ class _ScheduledBinding:
     handler: ScheduledHandler
 
 
+@dataclass(slots=True)
+class _TcpBinding:
+    config: TcpChannelConfig
+    handler: TcpFrameHandler
+
+
 def _parse_cron_interval_seconds(cron: str) -> float:
     """Best-effort parser converting simple 5-field cron expressions into seconds."""
     expr = cron.strip()
@@ -300,6 +322,66 @@ def schedule(
     def decorator(fn: ScheduledHandler) -> ScheduledHandler:
         setattr(fn, "__suremimi_cron__", cron)
         setattr(fn, "__suremimi_interval_seconds__", resolved_interval)
+        return fn
+
+    return decorator
+
+
+def on_tcp_frame(
+    config: str | Any | None = None,
+    *,
+    channel: str | None = None,
+    **kwargs: Any,
+) -> Callable[[TcpFrameHandler], TcpFrameHandler]:
+    """Register a YAML-driven TCP telegram handler (server or client, multi-framing, structured object).
+
+    Usage patterns:
+    1. External YAML file (recommended):
+       ``@on_tcp_frame("tcp_protocols.yaml", channel="plc_linksynk")``
+    2. Inline YAML / dict / ``TcpChannelConfig``:
+       ``@on_tcp_frame({"role": "server", "port": 9000, "framing": {"mode": "delimiter"}})``
+    3. Inline keyword parameters:
+       ``@on_tcp_frame(channel="scanner", role="server", port=9100, framing={"mode": "delimiter"})``
+    """
+    import os
+    from pathlib import Path
+
+    base_dir_env = os.environ.get("SUREMIMI_CONFIG_DIR")
+    base_dir: Path | None = Path(base_dir_env) if base_dir_env else None
+    if base_dir is None:
+        caller_frame = inspect.currentframe()
+        caller_file = (
+            caller_frame.f_back.f_code.co_filename
+            if caller_frame is not None and caller_frame.f_back is not None
+            else ""
+        )
+        if caller_file and not caller_file.startswith("<"):
+            p_caller = Path(caller_file)
+            if p_caller.exists():
+                base_dir = p_caller.parent
+    resolved_cfg = resolve_tcp_channel_config(
+        config=config,
+        channel=channel,
+        inline_kwargs=kwargs,
+        base_dir=base_dir,
+    )
+
+    def decorator(fn: TcpFrameHandler) -> TcpFrameHandler:
+        bindings = list(getattr(fn, "__suremimi_tcp_bindings__", []))
+        bindings.append(resolved_cfg)
+        setattr(fn, "__suremimi_tcp_bindings__", bindings)
+        if resolved_cfg.status_tag:
+            specs = list(getattr(fn, "__suremimi_memory_tags__", []))
+            if not any(s.path == resolved_cfg.status_tag for s in specs):
+                specs.append(
+                    MemoryTagSpec(
+                        path=resolved_cfg.status_tag,
+                        data_type="Bool",
+                        initial=False,
+                        description=f"TCP channel `{resolved_cfg.name}` ({resolved_cfg.role}) online status",
+                    )
+                )
+                setattr(fn, "__suremimi_memory_tags__", specs)
         return fn
 
     return decorator
@@ -456,6 +538,7 @@ class MimiTagContext:
         trigger_depth: int = 0,
         ws_active: bool = False,
         subscribe_all: bool = False,
+        tcp_runners: dict[str, TcpChannelRunner] | None = None,
     ) -> None:
         self.client = client
         self._cache: dict[str, Any] = cache if cache is not None else {}
@@ -466,6 +549,9 @@ class MimiTagContext:
         self._trigger_depth = int(trigger_depth)
         self._ws_active: bool = ws_active
         self._subscribe_all: bool = subscribe_all
+        self._tcp_runners: dict[str, TcpChannelRunner] = (
+            tcp_runners if tcp_runners is not None else {}
+        )
 
     def with_trigger_depth(self, trigger_depth: int) -> "MimiTagContext":
         """Create a lightweight invocation-scoped view sharing state & live cache with a new ``trigger_depth``."""
@@ -479,6 +565,7 @@ class MimiTagContext:
             trigger_depth=trigger_depth,
             ws_active=self._ws_active,
             subscribe_all=self._subscribe_all,
+            tcp_runners=self._tcp_runners,
         )
 
     def log(self, message: str, level: str = "INFO") -> None:
@@ -592,14 +679,35 @@ class MimiTagContext:
             limit=limit,
         )
 
+    async def tcp_send(
+        self,
+        channel: str,
+        payload: bytes | str | Mapping[str, Any],
+        *,
+        peer: str | None = None,
+        template: str | None = None,
+    ) -> int:
+        """Actively transmit a frame on a registered ``@on_tcp_frame`` channel.
+
+        Returns the number of active TCP peer connections the frame was written to.
+        """
+        runner = self._tcp_runners.get(channel)
+        if runner is None:
+            raise KeyError(
+                f"TCP channel `{channel}` is not running (active: {', '.join(sorted(self._tcp_runners))})"
+            )
+        return await runner.send(payload, peer=peer, template=template)
+
 
 class MimiScriptRuntime:
-    """Async execution engine dispatching live Binary WS deltas, timers, memory tags, and derived tags."""
+    """Async execution engine dispatching live Binary WS deltas, timers, TCP telegrams, memory tags, and derived tags."""
 
     def __init__(self, client: MimiClient) -> None:
         self.client = client
         self._tag_handlers: list[_TagChangeBinding] = []
         self._scheduled_handlers: list[_ScheduledBinding] = []
+        self._tcp_bindings: list[_TcpBinding] = []
+        self._tcp_runners: dict[str, TcpChannelRunner] = {}
         self._startup_handlers: list[LifecycleHandler] = []
         self._shutdown_handlers: list[LifecycleHandler] = []
         self._memory_tags: list[MemoryTagSpec] = []
@@ -607,12 +715,21 @@ class MimiScriptRuntime:
         self._id_to_path: dict[int, str] = {}
         self._values: dict[str, Any] = {}
         self._live_paths: set[str] = set()
-        self._ctx = MimiTagContext(client, self._values, self._live_paths)
+        self._ctx = MimiTagContext(
+            client,
+            self._values,
+            self._live_paths,
+            tcp_runners=self._tcp_runners,
+        )
         self._stop_event = asyncio.Event()
 
     @property
     def context(self) -> MimiTagContext:
         return self._ctx
+
+    @property
+    def tcp_runners(self) -> dict[str, TcpChannelRunner]:
+        return self._tcp_runners
 
     @property
     def memory_tag_specs(self) -> list[MemoryTagSpec]:
@@ -822,6 +939,22 @@ class MimiScriptRuntime:
 
         return decorator
 
+    def on_tcp_frame(
+        self,
+        config: str | Any | None = None,
+        *,
+        channel: str | None = None,
+        **kwargs: Any,
+    ) -> Callable[[TcpFrameHandler], TcpFrameHandler]:
+        """Decorator registering a YAML-driven TCP frame handler directly on this runtime."""
+
+        def decorator(fn: TcpFrameHandler) -> TcpFrameHandler:
+            on_tcp_frame(config, channel=channel, **kwargs)(fn)
+            self.register(fn)
+            return fn
+
+        return decorator
+
     def register(self, obj: Any) -> None:
         """Register a decorated handler, ``MemoryTagSpec``, or ``DerivedTagSpec``."""
         if isinstance(obj, MemoryTagSpec):
@@ -891,6 +1024,12 @@ class MimiScriptRuntime:
             )
             registered = True
 
+        tcp_cfgs: list[TcpChannelConfig] = getattr(obj, "__suremimi_tcp_bindings__", [])
+        if tcp_cfgs:
+            for tcfg in tcp_cfgs:
+                self._tcp_bindings.append(_TcpBinding(config=tcfg, handler=obj))
+            registered = True
+
         if getattr(obj, "__suremimi_on_startup__", False):
             if obj not in self._startup_handlers:
                 self._startup_handlers.append(obj)
@@ -903,7 +1042,7 @@ class MimiScriptRuntime:
 
         if not registered:
             raise ValueError(
-                f"object {obj!r} is not decorated with @on_tag_change, @schedule, @memory_tag, @derived_tag, @on_startup, or @on_shutdown"
+                f"object {obj!r} is not decorated with @on_tag_change, @on_tcp_frame, @schedule, @memory_tag, @derived_tag, @on_startup, or @on_shutdown"
             )
 
     def register_module(self, module_or_ns: Any) -> int:
@@ -927,6 +1066,7 @@ class MimiScriptRuntime:
                 or hasattr(obj, "__suremimi_tag_bindings__")
                 or hasattr(obj, "__suremimi_interval_seconds__")
                 or hasattr(obj, "__suremimi_cron__")
+                or hasattr(obj, "__suremimi_tcp_bindings__")
                 or hasattr(obj, "__suremimi_memory_tags__")
                 or hasattr(obj, "__suremimi_derived_tags__")
                 or getattr(obj, "__suremimi_on_startup__", False)
@@ -1119,6 +1259,42 @@ class MimiScriptRuntime:
             if inspect.isawaitable(res):
                 await res
 
+        # Start YAML-driven TCP channels (server & client roles)
+        self._tcp_runners.clear()
+        for tbinding in self._tcp_bindings:
+            cfg = tbinding.config
+
+            async def _invoke_tcp(
+                msg: TelegramMessage,
+                _binding: _TcpBinding = tbinding,
+            ) -> bytes | None:
+                res = _binding.handler(self._ctx, msg)
+                if inspect.isawaitable(res):
+                    res = await res
+                return encode_handler_reply(_binding.config, msg, res)
+
+            async def _on_status(
+                online: bool,
+                detail: str,
+                _cfg: TcpChannelConfig = cfg,
+            ) -> None:
+                if _cfg.status_tag:
+                    try:
+                        await self._ctx.set_memory(_cfg.status_tag, bool(online))
+                    except Exception:
+                        pass
+
+            runner = TcpChannelRunner(
+                cfg,
+                _invoke_tcp,
+                on_status=_on_status,
+                on_error=lambda err, _name=cfg.name: self._ctx.log(
+                    f"[tcp:{_name}] {err}", "WARN"
+                ),
+            )
+            await runner.start()
+            self._tcp_runners[cfg.name] = runner
+
         tasks: list[asyncio.Task[Any]] = []
         if self._tag_handlers or subscribe_all:
             tasks.append(
@@ -1140,6 +1316,9 @@ class MimiScriptRuntime:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            for runner in list(self._tcp_runners.values()):
+                await runner.stop()
+            self._tcp_runners.clear()
             for hook in self._shutdown_handlers:
                 res = hook(self._ctx)
                 if inspect.isawaitable(res):

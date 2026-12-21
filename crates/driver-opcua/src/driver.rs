@@ -4,6 +4,7 @@ use crate::config::OpcUaConfig;
 use crate::convert::{
     data_type_node_id_to_name, data_value_to_snapshot, format_access_level, json_to_variant,
     map_node_class, parse_node_id, reference_type_node_id_to_name,
+    variant_to_builtin_data_type_node_id,
 };
 use opcua::client::{ClientBuilder, DataChangeCallback, Session};
 use opcua::types::{
@@ -85,6 +86,7 @@ pub struct OpcUaDriver {
     subscription_ids: Arc<Mutex<Vec<u32>>>,
     last_latency_ms: Arc<AtomicU64>,
     last_error: Arc<RwLock<Option<String>>>,
+    write_type_cache: Arc<RwLock<HashMap<String, NodeId>>>,
 }
 
 impl OpcUaDriver {
@@ -101,6 +103,7 @@ impl OpcUaDriver {
             subscription_ids: Arc::new(Mutex::new(Vec::new())),
             last_latency_ms: Arc::new(AtomicU64::new(0)),
             last_error: Arc::new(RwLock::new(None)),
+            write_type_cache: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -300,6 +303,7 @@ impl IndustrialDriver for OpcUaDriver {
 
     async fn disconnect(&mut self) -> Result<()> {
         self.connected.store(false, Ordering::Release);
+        self.write_type_cache.write().clear();
 
         let sub_ids: Vec<u32> = {
             let mut guard = self.subscription_ids.lock();
@@ -736,28 +740,64 @@ impl IndustrialDriver for OpcUaDriver {
         let started = Instant::now();
         let nid = parse_node_id(node_id)?;
 
-        // Probe the target node's DataType attribute for exact Variant coercion.
-        let target_data_type = match session
-            .read(
-                &[ReadValueId::new(nid.clone(), AttributeId::DataType)],
-                TimestampsToReturn::Neither,
-                0.0,
-            )
-            .await
-        {
-            Ok(mut dvs) => dvs.pop().and_then(|dv| match dv.value {
-                Some(Variant::NodeId(dt_nid)) => Some(*dt_nid),
-                _ => None,
-            }),
-            Err(_) => None,
+        // Resolve & cache the target node's built-in scalar DataType for exact Variant coercion.
+        // For vendor-defined OPC UA subtypes (e.g., Siemens S7-1500 WORD `ns=3;i=3003` whose
+        // `as_data_type_id()` is not in ns=0), inspect the current wire Variant in the same batch!
+        let cached_dt = self.write_type_cache.read().get(node_id).cloned();
+        let target_data_type = if let Some(cached) = cached_dt {
+            Some(cached)
+        } else {
+            let resolved = match session
+                .read(
+                    &[
+                        ReadValueId::new(nid.clone(), AttributeId::DataType),
+                        ReadValueId::new(nid.clone(), AttributeId::Value),
+                    ],
+                    TimestampsToReturn::Neither,
+                    0.0,
+                )
+                .await
+            {
+                Ok(dvs) => {
+                    let from_attr = dvs
+                        .first()
+                        .and_then(|dv| match dv.value.as_ref() {
+                            Some(Variant::NodeId(dt_nid)) if dt_nid.as_data_type_id().is_ok() => {
+                                Some((**dt_nid).clone())
+                            }
+                            _ => None,
+                        });
+                    from_attr.or_else(|| {
+                        dvs.get(1)
+                            .and_then(|dv| dv.value.as_ref())
+                            .and_then(variant_to_builtin_data_type_node_id)
+                    })
+                }
+                Err(_) => None,
+            };
+            if let Some(ref dt) = resolved {
+                self.write_type_cache
+                    .write()
+                    .insert(node_id.to_string(), dt.clone());
+            }
+            resolved
         };
 
         let variant = json_to_variant(node_id, &value, target_data_type.as_ref())?;
+        // OPC UA Part 4 §5.10.4: servers such as Siemens S7-1500/1200 reject WriteValue
+        // with `BadWriteNotSupported` if status or timestamps are populated on client writes.
         let write_req = WriteValue {
             node_id: nid,
             attribute_id: AttributeId::Value as u32,
             index_range: NumericRange::None,
-            value: DataValue::new_now(variant),
+            value: DataValue {
+                value: Some(variant),
+                status: None,
+                source_timestamp: None,
+                source_picoseconds: None,
+                server_timestamp: None,
+                server_picoseconds: None,
+            },
         };
 
         let statuses = session

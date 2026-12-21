@@ -1,0 +1,197 @@
+# Declarative Multi-Protocol Industrial TCP Configuration for SureMimi Edge Bridge
+#
+# Controls transport role (`server` / `client`), wire framing, structured field parsing,
+# multi-variant dispatch, and symmetric reply encoding via pure YAML (zero pip deps).
+# Supports `${ENV:-default}` expansion identical to SureMimi `runtime.yaml`.
+
+version: "1"
+
+channels:
+  # =========================================================================
+  # 1. Siemens S7 LinkSynk / EcoDBS Fixed-Length Telegram (TCP Server)
+  #    Wire frame: 62B fixed header + 80B fixed body = 142B (`-` right-padded)
+  #    Reply frame: 3B status + 62B header + 80B body = 145B (`-` right-padded)
+  # =========================================================================
+  plc_linksynk:
+    role: server
+    host: "${TCP_LINKSYNK_HOST:-0.0.0.0}"
+    port: "${TCP_LINKSYNK_PORT:-9000}"
+    encoding: "utf-8"
+    keepalive: true
+    status_tag: "Edge/TCP/LinkSynk/Online"
+    framing:
+      mode: fixed_length
+      length: 142
+      max_frame_bytes: 4096
+    parser:
+      mode: fixed_fields
+      trim_right: "-"
+      dispatch_field: telegramType
+      header:
+        - { name: plcName, length: 20, type: str }
+        - { name: locationCode, length: 20, type: str }
+        - { name: telegramType, length: 4, type: str }
+        - { name: seqNr, length: 4, type: int }
+        - { name: timestamp, length: 14, type: str }
+      variants:
+        REQ:
+          - group: skid
+            fields:
+              - { name: skidNo, length: 10, type: str }
+              - { name: skidType, length: 6, type: str }
+          - group: body
+            fields:
+              - { name: vin, length: 20, type: str }
+              - { name: orderId, length: 16, type: str }
+              - { name: color, length: 8, type: str }
+              - { name: model, length: 20, type: str }
+        SYNC:
+          - group: skid
+            fields:
+              - { name: skidNo, length: 10, type: str }
+              - { name: skidType, length: 6, type: str }
+          - group: body
+            fields:
+              - { name: vin, length: 20, type: str }
+              - { name: orderId, length: 16, type: str }
+              - { name: color, length: 8, type: str }
+              - { name: resultCode, length: 4, type: str }
+              - { name: reserved, length: 16, type: str }
+    response:
+      mode: fixed_fields
+      pad_char: "-"
+      total_length: 145
+      framing:
+        mode: fixed_length
+        length: 145
+      fields:
+        - { name: rtnCode, length: 3, type: str, default: "200" }
+        - { name: plcName, length: 20, type: str, copy_from: plcName }
+        - { name: locationCode, length: 20, type: str, copy_from: locationCode }
+        - { name: telegramType, length: 4, type: str, copy_from: telegramType }
+        - { name: seqNr, length: 4, type: int, copy_from: seqNr, format: "{:04d}" }
+        - { name: timestamp, length: 14, type: str, copy_from: timestamp }
+        - group: skid
+          fields:
+            - { name: skidNo, length: 10, type: str, copy_from: skid.skidNo }
+            - { name: skidType, length: 6, type: str, copy_from: skid.skidType }
+        - group: body
+          fields:
+            - { name: vin, length: 20, type: str, copy_from: body.vin }
+            - { name: orderId, length: 16, type: str, copy_from: body.orderId }
+            - { name: color, length: 8, type: str, copy_from: body.color }
+            - { name: model, length: 20, type: str, copy_from: body.model }
+
+  # =========================================================================
+  # 2. Barcode / RFID Serial-to-Ethernet Scanner (TCP Server, CRLF Delimited)
+  #    Example frame: "ST01,LSVAA000001234567,SK1008\r\n"
+  # =========================================================================
+  barcode_scanner:
+    role: server
+    host: "${TCP_SCANNER_HOST:-0.0.0.0}"
+    port: "${TCP_SCANNER_PORT:-9100}"
+    encoding: "utf-8"
+    status_tag: "Edge/TCP/Scanner/Online"
+    framing:
+      mode: delimiter
+      delimiter: "\r\n"
+      strip_delimiter: true
+    parser:
+      mode: delimited_fields
+      separator: ","
+      fields:
+        - { name: station, type: str, trim: true }
+        - { name: vin, type: str, trim: true }
+        - { name: skidNo, type: str, trim: true, default: "" }
+    response:
+      mode: delimited_fields
+      separator: ","
+      fields:
+        - { name: status, type: str, default: "OK" }
+        - { name: vin, type: str, copy_from: vin }
+        - { name: message, type: str, default: "ACCEPTED" }
+
+  # =========================================================================
+  # 3. Tightening Controller Open Protocol (TCP Client, NUL-delimited + Heartbeat)
+  #    Dials controller, sends MID 0001 start, sends MID 9999 keepalive every 8s
+  # =========================================================================
+  tightening_open_protocol:
+    role: client
+    host: "${TCP_TIGHTENING_HOST:-127.0.0.1}"
+    port: "${TCP_TIGHTENING_PORT:-4545}"
+    encoding: "ascii"
+    reconnect_min_s: 1.0
+    reconnect_max_s: 15.0
+    connect_payload: "00200001001         \0"
+    heartbeat_interval_s: 8.0
+    heartbeat_payload: "00209999001         \0"
+    status_tag: "Edge/TCP/Tightening/Online"
+    framing:
+      mode: delimiter
+      delimiter: "\0"
+      strip_delimiter: true
+    parser:
+      mode: fixed_fields
+      dispatch_field: mid
+      header:
+        - { name: length, length: 4, type: int }
+        - { name: mid, length: 4, type: str }
+        - { name: revision, length: 3, type: str, trim: true }
+        - { name: reserved, length: 9, type: str, trim: true }
+      variants:
+        "0061":
+          - { name: vin, offset: 20, length: 25, type: str, trim: true }
+          - { name: pset, offset: 45, length: 3, type: int }
+          - { name: ok, offset: 48, length: 1, type: bool }
+          - { name: torqueNm, offset: 49, length: 6, type: float, scale: 0.01 }
+          - { name: angleDeg, offset: 55, length: 5, type: float, scale: 0.1 }
+
+  # =========================================================================
+  # 4. Generic Binary Length-Prefixed JSON Channel (TCP Client)
+  #    4-byte big-endian length header + UTF-8 JSON payload
+  # =========================================================================
+  custom_json_mes:
+    role: client
+    host: "${TCP_JSON_HOST:-127.0.0.1}"
+    port: "${TCP_JSON_PORT:-9200}"
+    encoding: "utf-8"
+    status_tag: "Edge/TCP/JsonBridge/Online"
+    framing:
+      mode: length_prefixed
+      length_size: 4
+      length_format: binary
+      byte_order: big
+      length_includes_header: false
+    parser:
+      mode: json
+      dispatch_field: type
+    response:
+      mode: json
+
+  # =========================================================================
+  # 5. Binary Struct Header+Body Socket Example (Dynamic Length + Big-Endian Struct)
+  #    Header: magic(u16be) + msg_type(u16be) + body_len(u16be) -> dynamic body
+  # =========================================================================
+  binary_sensor_socket:
+    role: server
+    host: "${TCP_BINARY_HOST:-127.0.0.1}"
+    port: "${TCP_BINARY_PORT:-9300}"
+    framing:
+      mode: header_body
+      header_length: 6
+      length_offset: 4
+      length_size: 2
+      length_format: binary
+      byte_order: big
+    parser:
+      mode: fixed_fields
+      dispatch_field: msgType
+      header:
+        - { name: magic, type: u16be }
+        - { name: msgType, type: u16be }
+        - { name: bodyLen, type: u16be }
+      variants:
+        "1":
+          - { name: stationId, type: u16be }
+          - { name: temperatureC, type: f32be }
+          - { name: okFlag, type: u8 }

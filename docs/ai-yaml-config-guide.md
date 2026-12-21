@@ -124,6 +124,11 @@ Top-level value MUST be a YAML list (`- name: ...`).
   - `remote_tsap`: default `"SIMATIC-ROOT-HMI"`
   - `session_key_fingerprint`: Optional explicit `FF:HHHHHHHHHHHHHHHH` override for V3 CSI (auto-probed when omitted)
   - `max_request_bytes`: Optional soft batch byte cap (`"0"` = unlimited up to negotiated `tags_per_read_max`)
+  - `subscription_mode`:
+    - `"auto"` (**default & recommended**): Automatically uses native S7CommPlus hardware push (`CreateObject(CLASS_SUBSCRIPTION)` + `RouteMode=0x20` RBE push + `CreditLimit=-1` unlimited, zero polling) for `>= 100ms` buckets and any sub-100ms cycle supported by the CPU; automatically falls back to fast RBE polling if the PLC reports `subscriptions_max == 0` or rejects sub-100ms cycles (e.g. S7-1500 FW V2.9 100ms hardware floor)
+    - `"native"` / `"push"`: Require native hardware push (auto-clamps `< 100ms` to `100ms` if rejected by the CPU)
+    - `"poll"` / `"poll_rbe"`: Force client-side RBE polling
+  - `native_max_items_per_sub`: Max tags per native PLC subscription object (default `"500"`, range `1..=2000`; larger buckets auto-shard across multiple native subscriptions)
 - **`source_address`** (all forms support optional `@<type>` write hint and `?scan=<class>`):
   - **Recommended — Global Symbolic Path**: `sym:MotorCtrl.Speed`, `sym:DB_Line1.Oven[0].Temp`, `sym:MArea.RunFlag`
   - **TIA Portal Quoted Symbolic Path**: `"DB_101"."WeldCurrent"` or `"DRIVE_HMI_IF_DB"."SEW3P"[0]."FaultCode"`
@@ -307,12 +312,23 @@ SureMimi supports BOTH:
 - `@memory_tag(path, data_type="Float64", initial=0.0, unit="", description="", record_history=True, sdt_deviation=None)`
 - `@on_tag_change("Plant/Oven/*/ActTemp")` (supports exact paths or `*` / `?` globs; handler signature `async def fn(ctx: TagContext, event: TagEvent)`)
 - `@schedule(interval_seconds=5.0)` (handler signature `async def fn(ctx: TagContext)`)
+- `@on_tcp_frame(config, channel=...)` (YAML-driven `server`/`client` multi-framing TCP telegram handler; signature `async def fn(ctx: TagContext, msg: TelegramMessage) -> bytes | str | dict | None`)
 - `ctx` methods:
   - `await ctx.read(path)` -> value or `None`
   - `await ctx.read_many([path1, path2])` -> `dict[str, Any]`
   - `await ctx.set_memory(path, value)` -> writes virtual memory tag (auto fans out to WS, MQTT, Historian)
-  - `await ctx.write_tag(path, value)` -> writes southbound PLC tag (requires tag `writable: true` and server NOT in `--read-only`)
+  - `await ctx.write_plc(path, value)` -> writes southbound PLC tag (requires tag `writable: true` and server NOT in `--read-only`)
+  - `await ctx.tcp_send(channel, payload, *, peer=None, template=None)` -> actively pushes an outbound frame on a running `@on_tcp_frame` channel
   - `ctx.log("message")` -> captured in `/api/v1/scripts/{id}/logs` and dry-run output
+
+### 4.2 YAML-Driven Multi-Framing TCP Protocol Bridge (`@on_tcp_frame`)
+
+For lightweight edge TCP <-> HTTP/MES telegram bridging (without running a separate Java/MySQL middleware), declare channels in YAML (supports `${ENV:-default}` and zero-pip-dependency stdlib YAML fallback):
+
+- **Roles (`role`)**: `server` (listen for PLC/scanner connections, clean port release on script hot-reload) | `client` (auto-reconnect, optional `connect_payload` handshake & `heartbeat_interval_s`/`heartbeat_payload`).
+- **Framing (`framing.mode`)**: `fixed_length` | `delimiter` (`\r\n`, `\0`, `delimiter_hex`) | `stx_etx` (`start_hex`, `end_hex`, `checksum_bytes`) | `length_prefixed` (`binary` or `ascii_decimal`, `big`/`little`, `length_includes_header`, `trailer_bytes`) | `header_body` (fixed header containing dynamic body-length field) | `raw_chunk`.
+- **Parser (`parser.mode`)**: `fixed_fields` (fixed-width text + binary `u8/u16be/u32le/f32be...` + nested `group` + `header`/`dispatch_field`/`variants`) | `delimited_fields` (positional or `key_value_sep`) | `regex` (named groups) | `json` | `raw`.
+- **Symmetric Reply (`response`)**: Return a `dict` from the handler to auto-copy request header fields (`copy_from`), pad fixed-width fields (`pad_char: "-"`), and wrap wire framing automatically. See full working sample in `examples/tcp-mes-bridge/`.
 
 ```python
 from suremimi import TagContext, TagEvent, memory_tag, on_tag_change
