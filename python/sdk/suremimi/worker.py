@@ -238,6 +238,7 @@ def compile_script_artifacts(
             or hasattr(obj, "__suremimi_tag_pattern__")
             or hasattr(obj, "__suremimi_interval_seconds__")
             or hasattr(obj, "__suremimi_cron__")
+            or hasattr(obj, "__suremimi_tcp_bindings__")
             or getattr(obj, "__suremimi_on_startup__", False)
             or getattr(obj, "__suremimi_on_shutdown__", False)
         )

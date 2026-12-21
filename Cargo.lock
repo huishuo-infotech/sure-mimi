@@ -2188,7 +2188,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "suremimi-cli"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-collector-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-core-types"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-driver-modbus"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2287,7 +2287,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-driver-opcua"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-opcua",
  "async-trait",
@@ -2304,7 +2304,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-driver-s7plus"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-driver-sdk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-driver-sim"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "crossbeam-channel",
  "fastrand",
@@ -2349,7 +2349,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-historian"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -2366,7 +2366,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-storage-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "rusqlite",
  "serde",
@@ -2378,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "suremimi-tag-engine"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "ahash",
  "crossbeam-channel",

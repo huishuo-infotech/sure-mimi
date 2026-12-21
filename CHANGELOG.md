@@ -2,6 +2,15 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
+## [0.2.1] - 2026-12-21
+
+### Fixed
+- **Hosted Python Worker `@on_tcp_frame` Discovery (`python/sdk/suremimi/worker.py`)**: Included `__suremimi_tcp_bindings__` in `compile_script_artifacts` decorator discovery so standalone `@on_tcp_frame` handlers without `status_tag` or `@memory_tag` are reliably registered in hosted sidecar scripts (parity with `MimiScriptRuntime.register_module`).
+
+### Changed
+- **Git Hygiene (`.gitignore`)**: Added `samples/` to `.gitignore` so local project-specific or vendor-specific sample packs remain outside the open-source repository.
+- **Python SDK Packaging**: Aligned `python/sdk/pyproject.toml` version to `0.2.1`.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added

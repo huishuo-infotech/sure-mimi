@@ -418,6 +418,21 @@ async def on_scan(ctx, msg):
         finally:
             await inst2.stop()
 
+    def test_compile_pure_on_tcp_frame_without_status_tag_or_memory_tags(self) -> None:
+        from suremimi.worker import compile_script_artifacts
+
+        code = '''
+from suremimi import on_tcp_frame
+
+@on_tcp_frame(channel="raw_tcp", role="server", host="127.0.0.1", port=0, framing={"mode": "fixed_length", "length": 16})
+async def handle_raw(ctx, msg):
+    return msg.raw
+'''
+        artifacts = compile_script_artifacts("pure_tcp_only", code)
+        self.assertEqual(len(artifacts.tcp_bindings), 1)
+        self.assertEqual(artifacts.tcp_bindings[0].config.name, "raw_tcp")
+        self.assertIn("on_tcp_frame(raw_tcp server", artifacts.trigger_summary)
+
 
 if __name__ == "__main__":
     unittest.main()
