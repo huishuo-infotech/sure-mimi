@@ -1,20 +1,22 @@
-# SureMimi (烁耳)
+# SureMimi
+
+**English** | [简体中文](README.zh-CN.md)
 
 [![CI](https://github.com/huishuo-infotech/sure-mimi/actions/workflows/ci.yml/badge.svg)](https://github.com/huishuo-infotech/sure-mimi/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
-[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](#quick-start--快速上手)
-[![Python 3.11+ Stdlib Only](https://img.shields.io/badge/python%20sdk-3.11%2B%20zero--dep-green.svg)](#zero-dependency-python-312-scripting--零外部依赖-python-二开)
+[![Rust 1.82+](https://img.shields.io/badge/rust-1.82%2B-orange.svg)](#quick-start)
+[![Python 3.11+ Stdlib Only](https://img.shields.io/badge/python%20sdk-3.11%2B%20zero--dep-green.svg)](#zero-dependency-python-312-scripting)
 [![AI YAML Guide](https://img.shields.io/badge/AI--Ready-YAML%20Manual-7c3aed.svg)](docs/ai-yaml-config-guide.md)
 
-**High-performance, pure-Rust, YAML-configured Industrial Edge Data Acquisition Gateway, Million-Tag UNS Engine, Edge Historian (SDT + WAL), MQTT / Sparkplug B Publisher, Prometheus Exporter, and Zero-Dependency Python 3.12 Scripting Runtime.**
+**High-performance, pure-Rust, single-binary open-source Industrial Edge Data Acquisition & Computing Gateway.**
 
-**SureMimi（烁耳）** 是一款完全独立可运行、单二进制交付的**开源工业边缘数采与计算网关**：面向工业现场打造，集 **GitOps 声明式 YAML/UDT 点位树（含运行时热重载）**、**百万点内存 Tag 引擎**、**纯 Rust 多协议驱动（OPC UA / 西门子 S7CommPlus / Modbus TCP & RTU）**、**边缘历史压缩、磁盘配额 WAL 与四大时序库读写降采样（TDengine / QuestDB / InfluxDB / ClickHouse）**、**MQTT/MQTTS & Sparkplug B / 原生 HTTPS·WSS / Prometheus 北向出口**，以及**零外部依赖 Python 3.12 二开脚本引擎**于一体。
+Built for industrial shop floors, SureMimi combines **GitOps declarative YAML/UDT tag trees (with live hot reload)**, a **million-tag in-memory TagEngine**, **pure-Rust southbound protocol drivers (OPC UA / Siemens S7CommPlus / Modbus TCP & RTU)**, **edge historian compression with quota-guarded WAL and 4 time-series databases (TDengine / QuestDB / InfluxDB / ClickHouse)**, **MQTT/MQTTS & Sparkplug B / native HTTPS·WSS / Prometheus northbound interfaces**, and a **zero-dependency Python 3.12 scripting runtime**.
 
-> **AI-First Onboarding / AI 协同接入**：将 [`docs/ai-yaml-config-guide.md`](docs/ai-yaml-config-guide.md)（或 [`llms.txt`](llms.txt)）直接喂给你的 AI 助手（Claude / Gemini / GPT / Cursor / Codex），附上 PLC 点位表即可一键生成通过 `suremimi config validate` 校验的声明式 YAML 工程与 Python 边缘计算脚本。
+> **AI-First Onboarding**: Feed [`docs/ai-yaml-config-guide.md`](docs/ai-yaml-config-guide.md) (or [`llms.txt`](llms.txt)) directly to your AI coding assistant (Claude / Gemini / GPT / Cursor / Codex) along with your PLC tag list to generate declarative YAML projects and Python edge scripts that pass `suremimi config validate` out of the box.
 
 ---
 
-## Architecture / 系统架构
+## Architecture
 
 ```text
   Southbound OT Protocols (Pure Rust, R/W + Hot Reload)
@@ -40,30 +42,30 @@
 
 ---
 
-## Key Capabilities / 核心能力
+## Key Capabilities
 
-- **Million-Tag 64-Shard SoA `TagEngine`**：每点位 24 字节紧凑热槽，支持 UNS 树状路径、UDT 模板批量实例化、绝对/百分比死区 RBE 过滤、内嵌 Rhai 微秒级表达式，以及运行时动态注册内存点与派生点。
-- **GitOps Declarative YAML ↔ SQLite Config + Multi-Profile Overlays + Live Hot-Reload**：通过 `project.yaml`、`runtime.yaml`、`profiles/<name>.yaml`、`devices.yaml`、`udts.yaml`、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）一站声明运行参数、设备点位表与环境差异；支持 `${ENV:-default}` 安全占位符与 `--profile prod,line-b` 顺序叠加覆写，支持 **`POST /api/v1/config/reload` 与 Unix `SIGHUP` 原子校验并免重启热重载**。
-- **Pure-Rust Multi-Protocol Southbound Drivers（支持物理写回与 API 热重载）**：
-  - **OPC UA (`opcua`)**：泛用第一主力驱动（基于 `async-opcua`），支持 RBE 订阅、安全策略与双向读写。
-  - **Siemens S7CommPlus (`s7plus`)**：基于辉烁独立开源的纯 Rust 协议栈 [`s7commplus-rs`](https://github.com/huishuo-infotech/s7commplus-rs) v0.3.0（零 OpenSSL/C 依赖），支持 S7-1200 / S7-1500 / PLCSIM 的 **TLS 1.3/1.2 (`rustls`)**、**Non-TLS V3 CSI SessionKey**、**Plain V1**、**Auto 自动回退**、密码/UMAC 认证、**原生硬件推送订阅（`CLASS_SUBSCRIPTION = 1001` / `0x33 Notification` + `auto/native/poll` 混合模式，500 点订阅延迟较轮询降低 4.5×）**、在线全局符号寻址与经典 DB 字节访问。
-  - **Modbus TCP / RTU-over-TCP / RTU Serial (`modbus`)**：连续寄存器自动合并读计划、大端/字序反转浮点编解码、线圈/寄存器写通，以及零 C 依赖纯 Rust CRC-16 RTU 帧（`modbus+rtu-tcp://` 串口服务器 & Unix `modbus+rtu:///dev/tty...`）。
-- **6-Stage Secondary Tag / Derived Pipeline（监控点二次配置）**：
-  - 无需重启驱动即可热挂载派生规则：`json_path`（JSON 字段/数组提取）→ `bit_index`（PLC 状态字按位拆包）→ `value_map`（状态码转工程文本）→ Rhai 表达式 / 线性 `scale * x + offset` → `clamp` 限幅 → `round_decimals` 小数保留 → `deadband` 死区过滤。
-  - 支持 `/api/v1/derived-tags/preview` 零副作用试算、省略 `target_path` 的原位元数据覆盖，以及强制 **DAG 环路检测**。
-- **Zero-Dependency Python 3.12 Scripting & YAML TCP Bridge Engine（零外部依赖 Python 二开与多形态 TCP 桥接）**：
-  - 既可通过 `POST /api/v1/scripts` 托管运行（内置跨平台 Sidecar Worker、沙箱 `dry-run`、触发深度与源头防环、独立故障隔离与日志追踪），也可作为独立外部脚本运行（仅依赖 Python 3.11+ 标准库，离线工控机开箱即用）。
-  - 内置 **`@on_tcp_frame` YAML 驱动多形态 TCP 协议引擎**（`server` / `client` 双角色，`fixed_length` / `delimiter` / `stx_etx` / `length_prefixed` / `header_body` / `raw_chunk` 6 种拆帧 + `fixed_fields` / `delimited_fields` / `regex` / `json` / `raw` 结构化报文对象与对称回包），可直接以单体轻量化脚本完成 PLC/扫码枪/拧紧枪 TCP 报文与外部 MES HTTP API 的边缘交接及本地 SQLite 断网补传（见 [`examples/tcp-mes-bridge/`](examples/tcp-mes-bridge/)）。
-- **Edge Historian（SDT 压缩 + 磁盘配额 CRC32 WAL + 四大时序库读写与 LTTB/时间桶降采样）**：
-  - 断网本地分段 CRC32 WAL 持久化零丢数，支持 `wal_max_total_bytes`（默认 1 GiB）总磁盘配额 FIFO 最老段环形淘汰（永不撑爆工控机磁盘）；开箱适配 **TDengine v3（多超级表窄表+UDT 宽表+分库路由）**、**QuestDB（HTTP/TCP ILP）**、**InfluxDB v2 & v3** 与 **ClickHouse（自动 MergeTree DDL + `JSONEachRow`）**，且 `/api/v1/historian/query` 全面打通外部时序库直查（离线自动降级内存缓存）与服务端 **LTTB / `bucket_avg` / `bucket_min_max`** 降采样。
-- **Standard Northbound Interfaces & OT Security Guardrails**：
-  - **MQTT(S) 3.1.1 & Eclipse Sparkplug B v1.0**：纯 Rust 实现，支持 **`mqtts://` TLS（`rustls` + 自定义 CA）**、UNS JSON 模式与标准 Sparkplug B Protobuf（`NBIRTH` / `NDATA` / LWT `NDEATH` / `NCMD Rebirth` + 可选 `NCMD`/`DCMD` 写回控制）。
-  - **Prometheus `/metrics`**（含 `/metric` 别名，Text Exposition Format `0.0.4`）实时暴露标签吞吐、内存占用、驱动连通性、Historian WAL 字节/配额/淘汰计数、Python Worker 与 MQTT 状态。
-  - **OT 安全护栏与原生 TLS**：支持原生 **HTTPS / WSS TLS 终结**（`--tls-cert` / `--tls-key`）；默认仅绑定 `127.0.0.1`，绑定局域网时强制 `--api-token`；支持 `--read-only` 锁定物理写 PLC。
+- **Million-Tag 64-Shard SoA `TagEngine`**: Compact 24-byte hot slots supporting UNS tree paths, bulk UDT instantiation, absolute/percentage deadband RBE filtering, embedded microsecond Rhai expressions, and runtime registration of memory and derived tags.
+- **GitOps Declarative YAML ↔ SQLite Config + Multi-Profile Overlays + Live Hot-Reload**: Declare runtime settings, device tag tables, and environment overlays across `project.yaml`, `runtime.yaml`, `profiles/<name>.yaml`, `devices.yaml`, `udts.yaml`, `instances.yaml`, and `tags.yaml` (or directory splits `*.yaml`); supports `${ENV:-default}` secret placeholders, ordered `--profile prod,line-b` overlays, and **atomic validated zero-downtime hot reload via `POST /api/v1/config/reload` or Unix `SIGHUP`**.
+- **Pure-Rust Multi-Protocol Southbound Drivers (Physical Writeback & API Hot Reload)**:
+  - **OPC UA (`opcua`)**: General-purpose primary driver (built on `async-opcua`) with RBE subscriptions, security policies, and bidirectional read/write.
+  - **Siemens S7CommPlus (`s7plus`)**: Powered by our standalone pure-Rust stack [`s7commplus-rs`](https://crates.io/crates/s7commplus-rs) `v0.3.0` (zero OpenSSL/C dependencies), supporting S7-1200 / S7-1500 / PLCSIM **TLS 1.3/1.2 (`rustls`)**, **Non-TLS V3 CSI SessionKey**, **Plain V1**, **Auto fallback**, password/UMAC authentication, **native hardware push subscriptions (`CLASS_SUBSCRIPTION = 1001` / `0x33 Notification` with `auto`/`native`/`poll` modes, reducing 500-tag latency by 4.5× vs polling)**, online global symbolic browsing, and classic DB raw byte access.
+  - **Modbus TCP / RTU-over-TCP / RTU Serial (`modbus`)**: Automatic contiguous register coalescing, big-endian/word-swapped float codecs, coil/register writes, and zero-C-dependency pure-Rust CRC-16 RTU framing (`modbus+rtu-tcp://` serial servers & Unix `modbus+rtu:///dev/tty...`).
+- **6-Stage Secondary Tag / Derived Pipeline**:
+  - Hot-attach derived pipelines without restarting drivers: `json_path` (JSON field/array extraction) → `bit_index` (PLC status word bit unpacking) → `value_map` (code-to-engineering text) → Rhai expression / linear `scale * x + offset` → `clamp` → `round_decimals` → `deadband`.
+  - Includes side-effect-free `/api/v1/derived-tags/preview`, in-place metadata overrides (by omitting `target_path`), and strict **DAG cycle detection**.
+- **Zero-Dependency Python 3.12 Scripting & YAML TCP Bridge Engine**:
+  - Runs either managed via `POST /api/v1/scripts` (cross-platform Sidecar Worker, sandbox `dry-run`, trigger-depth and origin loop guards, fault isolation, and log tracing) or standalone as external scripts using only Python 3.11+ stdlib (offline IPC ready).
+  - Built-in **`@on_tcp_frame` YAML-driven multi-mode TCP protocol engine** (`server` / `client`, 6 framers: `fixed_length` / `delimiter` / `stx_etx` / `length_prefixed` / `header_body` / `raw_chunk`, plus `fixed_fields` / `delimited_fields` / `regex` / `json` / `raw` structured codecs and symmetric replies) for lightweight PLC/scanner/tightening-tool TCP ↔ MES HTTP API edge bridging with local SQLite offline replay (see [`examples/tcp-mes-bridge/`](examples/tcp-mes-bridge/)).
+- **Edge Historian (SDT Compression + Quota-Guarded CRC32 WAL + 4 Time-Series DBs & LTTB/Bucket Downsampling)**:
+  - Segmented CRC32 disk WAL guarantees zero data loss during outages, with `wal_max_total_bytes` (default 1 GiB) FIFO oldest-segment eviction so industrial IPC disks never fill up. Out-of-the-box adapters for **TDengine v3 (multi-supertable narrow + UDT wide + per-DB routing)**, **QuestDB (HTTP/TCP ILP)**, **InfluxDB v2 & v3**, and **ClickHouse (auto MergeTree DDL + `JSONEachRow`)**. `/api/v1/historian/query` queries external TSDBs directly (falling back gracefully to in-memory ring cache when offline) with server-side **LTTB / `bucket_avg` / `bucket_min_max`** downsampling.
+- **Standard Northbound Interfaces & OT Security Guardrails**:
+  - **MQTT(S) 3.1.1 & Eclipse Sparkplug B v1.0**: Pure-Rust client supporting **`mqtts://` TLS (`rustls` + custom CA)**, UNS JSON, and Sparkplug B Protobuf (`NBIRTH` / `NDATA` / LWT `NDEATH` / `NCMD Rebirth` + optional `NCMD`/`DCMD` writeback).
+  - **Prometheus `/metrics`** (with `/metric` alias, Text Exposition Format `0.0.4`) exposing tag throughput, memory footprint, driver connectivity, Historian WAL bytes/quota/evictions, Python Worker, and MQTT health.
+  - **OT Security Guardrails & Native TLS**: Native **HTTPS / WSS TLS termination** (`--tls-cert` / `--tls-key`); binds `127.0.0.1` by default, requires `--api-token` for LAN binding, and supports `--read-only` to lock out physical PLC writes.
 
 ---
 
-## Reproducible Benchmark (`suremimi bench-1m`) / 实测性能基准
+## Reproducible Benchmark (`suremimi bench-1m`)
 
 Measured on a standard 16-vCPU Linux `x86_64` host running the built-in reproducible command:
 
@@ -81,7 +83,7 @@ cargo run --release -p suremimi-cli -- bench-1m --tags 1000000 --rate 0 --durati
 
 ---
 
-## Quick Start / 快速上手
+## Quick Start
 
 ### Option A: Run Locally from Source (Rust 1.82+)
 
@@ -135,7 +137,7 @@ export SUREMIMI_TDENGINE_PASS="replace-with-tdengine-pass"
 # 1. Inspect effective merged config & per-tag super-table routing (secrets redacted)
 suremimi config validate examples/starter-line --profile prod,line-b --print-effective
 
-# 2. Launch with one concise command (CLI flags still override Env > Profile > runtime.yaml!)
+# 2. Launch with one concise command (CLI flags still override Env > Profile > runtime.yaml)
 suremimi serve --config-dir examples/starter-line --profile prod,line-b
 ```
 
@@ -143,7 +145,7 @@ suremimi serve --config-dir examples/starter-line --profile prod,line-b
 
 ---
 
-## Zero-Dependency Python 3.12 Scripting / 零外部依赖 Python 二开
+## Zero-Dependency Python 3.12 Scripting
 
 `python/sdk` (`suremimi`) uses **zero external `pip` packages** (pure Python 3.11+ standard library HTTP + RFC 6455 Binary WebSocket). Run the included starter script directly:
 
@@ -178,7 +180,7 @@ async def calc_zone_delta(ctx: TagContext, event: TagEvent) -> None:
 
 ---
 
-## AI-Ready Configuration & Documentation / AI 协同配置与文档索引
+## AI-Ready Configuration & Documentation
 
 - **[`docs/ai-yaml-config-guide.md`](docs/ai-yaml-config-guide.md)** — Complete serde-verified YAML schema manual for AI agents & engineers (`project.yaml`, `devices.yaml`, `udts.yaml`, `instances.yaml`, `tags.yaml`, OPC UA / S7Plus / Modbus address formats, 6-stage derived rules, Python SDK contract, and anti-hallucination checklist)
 - **[`llms.txt`](llms.txt)** — Standard AI agent repository index
@@ -190,11 +192,11 @@ async def calc_zone_delta(ctx: TagContext, event: TagEvent) -> None:
 
 ---
 
-## Repository Structure / 仓库结构
+## Repository Structure
 
 ```text
 sure-mimi/
-├── Cargo.toml                 # Workspace manifest (consumes s7commplus-rs v0.2.0 from GitHub)
+├── Cargo.toml                 # Workspace manifest (consumes s7commplus-rs v0.3.0)
 ├── Dockerfile                 # Multi-stage Rust + Python 3 runtime container
 ├── docker-compose.yml         # Quick-start stack (QuestDB / TDengine / InfluxDB / Mosquitto / Prometheus)
 ├── llms.txt                   # AI coding agent index
@@ -210,9 +212,9 @@ sure-mimi/
 │   ├── driver-sdk/            # Unified IndustrialDriver trait & RBE subscription abstraction
 │   ├── driver-opcua/          # OPC UA southbound driver (async-opcua)
 │   ├── driver-s7plus/         # Siemens S7CommPlus driver (via standalone s7commplus-rs)
-│   ├── driver-modbus/         # Modbus TCP driver with contiguous register coalescing
+│   ├── driver-modbus/         # Modbus TCP/RTU driver with contiguous register coalescing
 │   ├── driver-sim/            # 1M-tag workshop simulator & bench-1m engine
-│   ├── historian/             # SDT compression + CRC32 Disk WAL + TDengine / QuestDB / InfluxDB sinks
+│   ├── historian/             # SDT compression + CRC32 Disk WAL + TDengine / QuestDB / InfluxDB / ClickHouse sinks
 │   ├── collector-server/      # Axum REST/WS, API auth, Derived pipeline, Python worker, MQTT/Sparkplug B, Prometheus
 │   └── cli/                   # Single `suremimi` binary (serve / bench-1m / init / config)
 └── python/
@@ -221,17 +223,17 @@ sure-mimi/
 
 ---
 
-## Optional Ecosystem Integrations / 可选生态集成
+## Optional Ecosystem Integrations
 
-SureMimi runs **100% standalone** with zero dependency on any proprietary software. For teams adopting the broader **Huishuo Tech (辉烁科技)** industrial software suite, SureMimi also includes optional, opt-in flags for:
-- **Edge-Initiated Reverse Tunnel (`--augen-url`, `--gan-token`)**: Connects NAT/firewall-isolated edge nodes outbound to one or multiple **SureAugen (烁眼)** WebSCADA / HMI gateways (Active-Active Dual-Homed HA) over a full-duplex WebSocket tunnel with scalable incremental/chunked catalog sync.
-- **Control-Plane Heartbeat (`--core-url`)**: Reports node telemetry heartbeats to **SureCore (烁核)** MOM control planes.
+SureMimi runs **100% standalone** with zero dependency on any proprietary software. For teams adopting the broader **Huishuo InfoTech** industrial software suite, SureMimi also includes optional, opt-in flags for:
+- **Edge-Initiated Reverse Tunnel (`--augen-url`, `--gan-token`)**: Connects NAT/firewall-isolated edge nodes outbound to one or multiple **SureAugen** WebSCADA / HMI gateways (Active-Active Dual-Homed HA) over a full-duplex WebSocket tunnel with scalable incremental/chunked catalog sync.
+- **Control-Plane Heartbeat (`--core-url`)**: Reports node telemetry heartbeats to **SureCore** MOM control planes.
 
 Both features remain completely inactive unless explicitly configured.
 
 ---
 
-## License & Attribution / 开源许可
+## License & Attribution
 
 Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)).
 See [`NOTICE`](NOTICE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for third-party dependency attributions (including unmodified `async-opcua` under MPL-2.0 and `s7commplus-rs` under Apache-2.0 OR MIT). Zero GPL/AGPL dependencies are used.
