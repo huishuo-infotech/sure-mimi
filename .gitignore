@@ -13,4 +13,16 @@ build/
 *.db-wal
 *.db-shm
 .DS_Store
+
+# Prevent accidental commits of slide decks, review PDFs, Office reports & prototype build outputs
+*.ppt
+*.pptx
+*.key
+*.pdf
+*.doc
+*.docx
+*.xls
+*.xlsx
+docs/review_build/
+docs/reference/
 samples/
