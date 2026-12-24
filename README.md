@@ -104,6 +104,8 @@ cargo run --release -p suremimi-cli -- serve \
   --config-dir examples/starter-line
 ```
 
+> **Windows Build Note**: On Windows, use the default **`x86_64-pc-windows-msvc`** toolchain (verified in CI). If you build with **`x86_64-pc-windows-gnu`** (MinGW), pass `-j 1` (e.g., `cargo build --release -j 1`) to avoid the Windows GNU Cargo jobserver named-pipe deadlock during parallel codegen/linking of `windows-sys`, `percent-encoding`, and bundled C crates (`rusqlite`/`ring`).
+
 Verify immediately in another terminal:
 
 ```bash

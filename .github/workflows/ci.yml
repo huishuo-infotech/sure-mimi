@@ -34,3 +34,14 @@ jobs:
           PYTHONPATH=python/sdk python3 -m unittest discover -s python/sdk/tests -p "test_worker_and_scripts.py" -v
           PYTHONPATH=python/sdk python3 -m unittest discover -s python/sdk/tests -p "test_tcp_protocol.py" -v
           PYTHONPATH=python/sdk python3 examples/tcp-mes-bridge/mock_mes_and_plc_demo.py
+
+  windows-msvc:
+    name: Windows (MSVC) Build & Smoke Validate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build suremimi-cli & validate starter YAML (x86_64-pc-windows-msvc)
+        run: |
+          cargo build -p suremimi-cli
+          cargo run -p suremimi-cli -- config validate examples/starter-line

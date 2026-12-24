@@ -102,6 +102,8 @@ cargo run --release -p suremimi-cli -- serve \
   --config-dir examples/starter-line
 ```
 
+> **Windows 构建提示**：在 Windows 下推荐使用默认的 **`x86_64-pc-windows-msvc`** 工具链（CI 已覆盖验证）。若受限必须使用 **`x86_64-pc-windows-gnu`**（MinGW）工具链，请添加 `-j 1`（例如 `cargo build --release -j 1`），以规避并行编译/链接 `windows-sys`、`percent-encoding` 及内置 C 依赖（`rusqlite`/`ring`）时的 Windows GNU jobserver 命名管道死锁问题。
+
 在另一个终端立即验证：
 
 ```bash
