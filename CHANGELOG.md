@@ -2,7 +2,7 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
-## [0.2.1] - 2026-12-29
+## [0.2.2] - 2026-12-30
 
 ### Added
 - **Historian Storage Groups (`on_change` / `periodic` / `hybrid`) & 3-Layer YAML Policy Inheritance**:
@@ -19,8 +19,12 @@ All notable changes to **SureMimi (烁耳)** are documented in this file.
   - Retired parallel `udts.yaml` generation: `suremimi init`, `export_to_dir`, and `examples/starter-line/` now emit exclusively canonical `ontology/*.ontology.yaml` (`sureaugen.ontology/v1`) and `instances.yaml` using `ontology_type:`. Legacy `udts.yaml` remains read-only backward-compatible and is automatically elevated into `ontology_types` on load.
   - Canonicalized TDengine wide super-table (`ontology_type`) and history routing (`match_ontology`) YAML keys (retaining `udt_name` / `match_udt` read aliases).
 
+## [0.2.1] - 2026-12-21
+
 ### Fixed
 - **Hosted Python Worker `@on_tcp_frame` Discovery (`python/sdk/suremimi/worker.py`)**: Included `__suremimi_tcp_bindings__` in `compile_script_artifacts` decorator discovery so standalone `@on_tcp_frame` handlers without `status_tag` or `@memory_tag` are reliably registered in hosted sidecar scripts (parity with `MimiScriptRuntime.register_module`).
+
+### Changed
 - **Git Hygiene (`.gitignore`)**: Added `samples/` to `.gitignore` so local project-specific or vendor-specific sample packs remain outside the open-source repository.
 - **Python SDK Packaging**: Aligned `python/sdk/pyproject.toml` version to `0.2.1`.
 
