@@ -1443,6 +1443,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "openprotocol-rs"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23aefffa984380482a80b15123200d145934518cf4c262dc08c79976c97b5f62"
+dependencies = [
+ "bytes",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "parking_lot"
 version = "0.12.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2207,6 +2220,8 @@ dependencies = [
  "suremimi-core-types",
  "suremimi-driver-modbus",
  "suremimi-driver-opcua",
+ "suremimi-driver-openprotocol",
+ "suremimi-driver-s7classic",
  "suremimi-driver-s7plus",
  "suremimi-driver-sdk",
  "suremimi-driver-sim",
@@ -2244,6 +2259,8 @@ dependencies = [
  "suremimi-core-types",
  "suremimi-driver-modbus",
  "suremimi-driver-opcua",
+ "suremimi-driver-openprotocol",
+ "suremimi-driver-s7classic",
  "suremimi-driver-s7plus",
  "suremimi-driver-sdk",
  "suremimi-historian",
@@ -2298,6 +2315,37 @@ dependencies = [
  "suremimi-core-types",
  "suremimi-driver-sdk",
  "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "suremimi-driver-openprotocol"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "openprotocol-rs",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "suremimi-core-types",
+ "suremimi-driver-sdk",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "suremimi-driver-s7classic"
+version = "0.2.1"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "suremimi-core-types",
+ "suremimi-driver-sdk",
  "tokio",
  "tracing",
 ]

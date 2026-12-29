@@ -12,7 +12,9 @@ use suremimi_core_types::{DataType, Quality, TagId, TagValue, Vtq};
 pub enum ProtocolKind {
     OpcUa,
     S7CommPlus,
+    S7Classic,
     ModbusTcp,
+    OpenProtocol,
     Simulator,
 }
 
@@ -21,7 +23,9 @@ impl fmt::Display for ProtocolKind {
         match self {
             Self::OpcUa => f.write_str("opc_ua"),
             Self::S7CommPlus => f.write_str("s7_comm_plus"),
+            Self::S7Classic => f.write_str("s7_classic"),
             Self::ModbusTcp => f.write_str("modbus_tcp"),
+            Self::OpenProtocol => f.write_str("open_protocol"),
             Self::Simulator => f.write_str("simulator"),
         }
     }

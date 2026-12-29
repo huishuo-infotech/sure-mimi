@@ -7,7 +7,9 @@ members = [
     "crates/driver-sdk",
     "crates/driver-opcua",
     "crates/driver-s7plus",
+    "crates/driver-s7classic",
     "crates/driver-modbus",
+    "crates/driver-openprotocol",
     "crates/driver-sim",
     "crates/historian",
     "crates/collector-server",
@@ -30,13 +32,16 @@ suremimi-storage-config = { path = "crates/storage-config" }
 suremimi-driver-sdk = { path = "crates/driver-sdk" }
 suremimi-driver-opcua = { path = "crates/driver-opcua" }
 suremimi-driver-s7plus = { path = "crates/driver-s7plus" }
+suremimi-driver-s7classic = { path = "crates/driver-s7classic" }
 suremimi-driver-modbus = { path = "crates/driver-modbus" }
+suremimi-driver-openprotocol = { path = "crates/driver-openprotocol" }
 suremimi-driver-sim = { path = "crates/driver-sim" }
 suremimi-historian = { path = "crates/historian" }
 suremimi-collector-server = { path = "crates/collector-server" }
 
 # Standalone open-source Huishuo crates
 s7commplus-rs = { git = "https://github.com/huishuo-infotech/s7commplus-rs.git", tag = "v0.3.0" }
+openprotocol-rs = { version = "0.1", default-features = false, features = ["serde"] }
 
 # Async traits, protocols & HTTP
 async-trait = "0.1"

@@ -5,6 +5,7 @@
 use crate::downsample::{downsample_points, DownsampleMode, HistoryQueryRequest};
 use crate::error::{HistorianError, Result};
 use crate::point::HistoryPoint;
+use crate::policy::{HistoryCleanupReport, HistoryCleanupRequest};
 use crate::router::{HistoryRouter, ResolvedRoute};
 use async_trait::async_trait;
 use chrono::DateTime;
@@ -44,6 +45,21 @@ pub trait HistorySink: Send + Sync {
         Err(HistorianError::SinkQuery {
             sink: self.name().to_string(),
             reason: "history read query is not supported by this sink".to_string(),
+        })
+    }
+
+    /// Execute retroactive dirty-data or retention cleanup against this backend.
+    async fn cleanup(&self, req: &HistoryCleanupRequest) -> Result<HistoryCleanupReport> {
+        Ok(HistoryCleanupReport {
+            sink: self.name().to_string(),
+            dry_run: req.dry_run,
+            matched_points: 0,
+            deleted_points: 0,
+            executed_statements: 0,
+            note: Some(format!(
+                "retroactive row-level cleanup is not supported by sink `{}`",
+                self.name()
+            )),
         })
     }
 }
@@ -744,6 +760,150 @@ impl HistorySink for TdengineSink {
             req.limit,
             req.bucket_ms,
         ))
+    }
+
+    async fn cleanup(&self, req: &HistoryCleanupRequest) -> Result<HistoryCleanupReport> {
+        if !req.has_any_predicate() {
+            return Ok(HistoryCleanupReport {
+                sink: self.name().to_string(),
+                dry_run: req.dry_run,
+                matched_points: 0,
+                deleted_points: 0,
+                executed_statements: 0,
+                note: Some("no cleanup predicate specified".to_string()),
+            });
+        }
+
+        let targets: Vec<(String, TdengineSuperTableSpec)> = if let Some(ref tp) = req.tag_path {
+            let route = self.router.resolve(tp, DataType::F64);
+            let spec = self.resolve_spec(&route.target);
+            vec![(self.effective_db_for(&spec), spec)]
+        } else {
+            let mut seen = HashSet::new();
+            let mut list = Vec::new();
+            let default_spec = self.resolve_spec(&self.config.super_table);
+            let default_db = self.effective_db_for(&default_spec);
+            if seen.insert((default_db.clone(), default_spec.name.clone())) {
+                list.push((default_db, default_spec));
+            }
+            for spec in self.stable_specs.values() {
+                let db = self.effective_db_for(spec);
+                if seen.insert((db.clone(), spec.name.clone())) {
+                    list.push((db, spec.clone()));
+                }
+            }
+            list
+        };
+
+        let mut total_matched = 0u64;
+        let mut total_deleted = 0u64;
+        let mut executed = 0usize;
+
+        for (db, spec) in targets {
+            let stable = sanitize_tdengine_ident(&spec.name);
+            let mut and_parts = Vec::new();
+            if let Some(ref tp) = req.tag_path {
+                if spec.mode == SuperTableMode::Narrow {
+                    and_parts.push(format!("`tag_path` = '{}'", escape_sql_string(tp)));
+                }
+            }
+            if let Some(from) = req.from_ms {
+                and_parts.push(format!("ts >= {from}"));
+            }
+            if let Some(to) = req.to_ms {
+                and_parts.push(format!("ts <= {to}"));
+            }
+
+            let mut dirty_or_parts = Vec::new();
+            if let Some(before) = req.before_ms {
+                dirty_or_parts.push(format!("ts < {before}"));
+            }
+            if req.purge_bad_quality {
+                dirty_or_parts.push("quality < 16384".to_string());
+            }
+            if spec.mode == SuperTableMode::Narrow
+                && matches!(
+                    spec.value_schema,
+                    NarrowValueSchema::Universal | NarrowValueSchema::Numeric
+                )
+            {
+                if let Some([a, b]) = req.valid_range {
+                    if a.is_finite() && b.is_finite() {
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        dirty_or_parts.push(format!("(val < {lo} OR val > {hi})"));
+                    }
+                }
+                if !req.sentinel_values.is_empty() {
+                    let eps = req
+                        .sentinel_epsilon
+                        .filter(|e| e.is_finite() && *e >= 0.0)
+                        .unwrap_or(1e-6);
+                    for &s in &req.sentinel_values {
+                        if s.is_finite() {
+                            dirty_or_parts
+                                .push(format!("(val >= {} AND val <= {})", s - eps, s + eps));
+                        }
+                    }
+                }
+            }
+
+            if !dirty_or_parts.is_empty() {
+                and_parts.push(format!("({})", dirty_or_parts.join(" OR ")));
+            }
+            if and_parts.is_empty() {
+                continue;
+            }
+            let where_sql = and_parts.join(" AND ");
+            let sql = if req.dry_run {
+                format!("SELECT COUNT(*) FROM `{db}`.`{stable}` WHERE {where_sql}")
+            } else {
+                format!("DELETE FROM `{db}`.`{stable}` WHERE {where_sql}")
+            };
+
+            let resp = self
+                .client
+                .post(self.rest_sql_url_for(&db))
+                .basic_auth(&self.config.username, Some(&self.config.password))
+                .body(sql)
+                .send()
+                .await
+                .map_err(|e| HistorianError::SinkWrite {
+                    sink: self.name().to_string(),
+                    reason: format!("TDengine cleanup HTTP failed: {e}"),
+                })?;
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(HistorianError::SinkWrite {
+                    sink: self.name().to_string(),
+                    reason: format!("TDengine cleanup HTTP {}: {body}", status.as_u16()),
+                });
+            }
+            let json: JsonValue = serde_json::from_str(&body).unwrap_or(JsonValue::Null);
+            let rows_val = json
+                .get("data")
+                .and_then(|d| d.as_array())
+                .and_then(|rows| rows.first())
+                .and_then(|r| r.as_array())
+                .and_then(|cols| cols.first())
+                .and_then(|v| v.as_u64())
+                .or_else(|| json.get("rows").and_then(|v| v.as_u64()))
+                .unwrap_or(0);
+            executed += 1;
+            total_matched = total_matched.saturating_add(rows_val);
+            if !req.dry_run {
+                total_deleted = total_deleted.saturating_add(rows_val);
+            }
+        }
+
+        Ok(HistoryCleanupReport {
+            sink: self.name().to_string(),
+            dry_run: req.dry_run,
+            matched_points: total_matched,
+            deleted_points: total_deleted,
+            executed_statements: executed,
+            note: None,
+        })
     }
 }
 
@@ -1577,6 +1737,94 @@ impl HistorySink for InfluxDbSink {
             req.bucket_ms,
         ))
     }
+
+    async fn cleanup(&self, req: &HistoryCleanupRequest) -> Result<HistoryCleanupReport> {
+        if !req.has_any_predicate() {
+            return Ok(HistoryCleanupReport {
+                sink: self.name().to_string(),
+                dry_run: req.dry_run,
+                matched_points: 0,
+                deleted_points: 0,
+                executed_statements: 0,
+                note: Some("no cleanup predicate specified".to_string()),
+            });
+        }
+        if req.dry_run {
+            return Ok(HistoryCleanupReport {
+                sink: self.name().to_string(),
+                dry_run: true,
+                matched_points: 0,
+                deleted_points: 0,
+                executed_statements: 0,
+                note: Some(
+                    "InfluxDB /api/v2/delete does not report dry-run row counts; set dry_run=false to execute time/tag deletion."
+                        .to_string(),
+                ),
+            });
+        }
+
+        let start_ms = req.from_ms.unwrap_or(0);
+        let stop_ms = req
+            .before_ms
+            .or(req.to_ms)
+            .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+        let start_iso = DateTime::from_timestamp_millis(start_ms)
+            .unwrap_or(DateTime::UNIX_EPOCH)
+            .to_rfc3339();
+        let stop_iso = DateTime::from_timestamp_millis(stop_ms)
+            .unwrap_or_else(chrono::Utc::now)
+            .to_rfc3339();
+
+        let mut predicate_parts = Vec::new();
+        if let Some(ref tp) = req.tag_path {
+            let meas = self.router.resolve(tp, DataType::F64).target;
+            predicate_parts.push(format!("_measurement=\"{}\"", meas.replace('"', "\\\"")));
+            predicate_parts.push(format!("tag_path=\"{}\"", tp.replace('"', "\\\"")));
+        }
+        let body = serde_json::json!({
+            "start": start_iso,
+            "stop": stop_iso,
+            "predicate": predicate_parts.join(" AND "),
+        });
+
+        let base = self.config.endpoint_url.trim_end_matches('/');
+        let del_url = format!(
+            "{base}/api/v2/delete?org={}&bucket={}",
+            percent_encode_query(&self.config.org),
+            percent_encode_query(&self.config.bucket),
+        );
+        let mut http_req = self.client.post(&del_url).json(&body);
+        if let Some(tok) = self
+            .config
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            http_req = http_req.header("Authorization", format!("Token {tok}"));
+        }
+        let resp = http_req.send().await.map_err(|e| HistorianError::SinkWrite {
+            sink: self.name().to_string(),
+            reason: format!("InfluxDB delete HTTP failed: {e}"),
+        })?;
+        let status = resp.status();
+        if !status.is_success() {
+            let txt = resp.text().await.unwrap_or_default();
+            return Err(HistorianError::SinkWrite {
+                sink: self.name().to_string(),
+                reason: format!("InfluxDB delete HTTP {}: {txt}", status.as_u16()),
+            });
+        }
+
+        Ok(HistoryCleanupReport {
+            sink: self.name().to_string(),
+            dry_run: false,
+            matched_points: 0,
+            deleted_points: 0,
+            executed_statements: 1,
+            note: Some("InfluxDB /api/v2/delete accepted (asynchronous bucket compaction).".to_string()),
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1899,6 +2147,157 @@ impl HistorySink for ClickHouseSink {
             req.limit,
             req.bucket_ms,
         ))
+    }
+
+    async fn cleanup(&self, req: &HistoryCleanupRequest) -> Result<HistoryCleanupReport> {
+        if !req.has_any_predicate() {
+            return Ok(HistoryCleanupReport {
+                sink: self.name().to_string(),
+                dry_run: req.dry_run,
+                matched_points: 0,
+                deleted_points: 0,
+                executed_statements: 0,
+                note: Some("no cleanup predicate specified".to_string()),
+            });
+        }
+
+        let tbl = if let Some(ref tp) = req.tag_path {
+            sanitize_tdengine_ident(&self.router.resolve(tp, DataType::F64).target)
+        } else {
+            sanitize_tdengine_ident(&self.config.table)
+        };
+
+        let mut and_parts = Vec::new();
+        if let Some(ref tp) = req.tag_path {
+            and_parts.push(format!("tag_path = '{}'", escape_sql_string(tp)));
+        }
+        if let Some(from) = req.from_ms {
+            and_parts.push(format!("ts >= fromUnixTimestamp64Milli({from})"));
+        }
+        if let Some(to) = req.to_ms {
+            and_parts.push(format!("ts <= fromUnixTimestamp64Milli({to})"));
+        }
+
+        let mut dirty_or_parts = Vec::new();
+        if let Some(before) = req.before_ms {
+            dirty_or_parts.push(format!("ts < fromUnixTimestamp64Milli({before})"));
+        }
+        if req.purge_bad_quality {
+            dirty_or_parts.push("quality < 16384".to_string());
+        }
+        if req.purge_non_finite {
+            dirty_or_parts.push("(isNaN(value_f64) OR isInfinite(value_f64))".to_string());
+        }
+        if let Some([a, b]) = req.valid_range {
+            if a.is_finite() && b.is_finite() {
+                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                dirty_or_parts.push(format!(
+                    "(value_f64 IS NOT NULL AND (value_f64 < {lo} OR value_f64 > {hi}))"
+                ));
+            }
+        }
+        if !req.sentinel_values.is_empty() {
+            let eps = req
+                .sentinel_epsilon
+                .filter(|e| e.is_finite() && *e >= 0.0)
+                .unwrap_or(1e-6);
+            for &s in &req.sentinel_values {
+                if s.is_finite() {
+                    dirty_or_parts.push(format!(
+                        "(value_f64 IS NOT NULL AND abs(value_f64 - {s}) <= {eps})"
+                    ));
+                }
+            }
+        }
+
+        if !dirty_or_parts.is_empty() {
+            and_parts.push(format!("({})", dirty_or_parts.join(" OR ")));
+        }
+        if and_parts.is_empty() {
+            return Ok(HistoryCleanupReport {
+                sink: self.name().to_string(),
+                dry_run: req.dry_run,
+                matched_points: 0,
+                deleted_points: 0,
+                executed_statements: 0,
+                note: Some("no applicable ClickHouse cleanup predicate".to_string()),
+            });
+        }
+        let where_sql = and_parts.join(" AND ");
+
+        let count_query =
+            format!("SELECT count() FROM `{tbl}` WHERE {where_sql} FORMAT TabSeparated");
+        let count_url = format!(
+            "{}/?database={}&query={}",
+            self.base_url(),
+            percent_encode_query(&self.config.database),
+            percent_encode_query(&count_query),
+        );
+        let resp = self
+            .auth_headers(self.client.get(&count_url))
+            .send()
+            .await
+            .map_err(|e| HistorianError::SinkQuery {
+                sink: self.name().to_string(),
+                reason: format!("ClickHouse cleanup count failed: {e}"),
+            })?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(HistorianError::SinkQuery {
+                sink: self.name().to_string(),
+                reason: format!("ClickHouse cleanup count HTTP {}: {body}", status.as_u16()),
+            });
+        }
+        let matched = body.trim().parse::<u64>().unwrap_or(0);
+        if req.dry_run || matched == 0 {
+            return Ok(HistoryCleanupReport {
+                sink: self.name().to_string(),
+                dry_run: req.dry_run,
+                matched_points: matched,
+                deleted_points: 0,
+                executed_statements: 1,
+                note: None,
+            });
+        }
+
+        let delete_query = format!(
+            "ALTER TABLE `{tbl}` DELETE WHERE {where_sql} SETTINGS mutations_sync = 1"
+        );
+        let delete_url = format!(
+            "{}/?database={}&query={}",
+            self.base_url(),
+            percent_encode_query(&self.config.database),
+            percent_encode_query(&delete_query),
+        );
+        let del_resp = self
+            .auth_headers(self.client.post(&delete_url))
+            .send()
+            .await
+            .map_err(|e| HistorianError::SinkWrite {
+                sink: self.name().to_string(),
+                reason: format!("ClickHouse cleanup delete failed: {e}"),
+            })?;
+        let del_status = del_resp.status();
+        if !del_status.is_success() {
+            let err_body = del_resp.text().await.unwrap_or_default();
+            return Err(HistorianError::SinkWrite {
+                sink: self.name().to_string(),
+                reason: format!(
+                    "ClickHouse cleanup delete HTTP {}: {err_body}",
+                    del_status.as_u16()
+                ),
+            });
+        }
+
+        Ok(HistoryCleanupReport {
+            sink: self.name().to_string(),
+            dry_run: false,
+            matched_points: matched,
+            deleted_points: matched,
+            executed_statements: 2,
+            note: None,
+        })
     }
 }
 
@@ -2300,6 +2699,61 @@ impl HistorySink for MemorySink {
             req.bucket_ms,
         ))
     }
+
+    async fn cleanup(&self, req: &HistoryCleanupRequest) -> Result<HistoryCleanupReport> {
+        if !req.has_any_predicate() {
+            return Ok(HistoryCleanupReport {
+                sink: self.name().to_string(),
+                dry_run: req.dry_run,
+                matched_points: 0,
+                deleted_points: 0,
+                executed_statements: 0,
+                note: Some("no cleanup predicate specified".to_string()),
+            });
+        }
+        let mut guard = self.inner.lock();
+        let mut matched = 0u64;
+        let mut deleted = 0u64;
+        if let Some(ref target) = req.tag_path {
+            if let Some(bucket) = guard.buckets.get_mut(target) {
+                let before_len = bucket.len();
+                if req.dry_run {
+                    matched = bucket.iter().filter(|pt| req.matches_point(pt)).count() as u64;
+                } else {
+                    bucket.retain(|pt| !req.matches_point(pt));
+                    let removed = before_len.saturating_sub(bucket.len());
+                    matched = removed as u64;
+                    deleted = removed as u64;
+                    guard.total_points = guard.total_points.saturating_sub(removed);
+                }
+            }
+        } else {
+            let mut total_removed = 0usize;
+            for bucket in guard.buckets.values_mut() {
+                let before_len = bucket.len();
+                if req.dry_run {
+                    matched += bucket.iter().filter(|pt| req.matches_point(pt)).count() as u64;
+                } else {
+                    bucket.retain(|pt| !req.matches_point(pt));
+                    let removed = before_len.saturating_sub(bucket.len());
+                    total_removed += removed;
+                    matched += removed as u64;
+                    deleted += removed as u64;
+                }
+            }
+            if !req.dry_run {
+                guard.total_points = guard.total_points.saturating_sub(total_removed);
+            }
+        }
+        Ok(HistoryCleanupReport {
+            sink: self.name().to_string(),
+            dry_run: req.dry_run,
+            matched_points: matched,
+            deleted_points: deleted,
+            executed_statements: 1,
+            note: None,
+        })
+    }
 }
 
 /// Composite [`HistorySink`] that delivers every batch to a primary external TSDB sink
@@ -2372,6 +2826,14 @@ impl HistorySink for CachedHistorySink {
     async fn query_history(&self, req: &HistoryQueryRequest) -> Result<Vec<HistoryPoint>> {
         let (pts, _, _) = self.query_with_source(req, false).await;
         Ok(pts)
+    }
+
+    async fn cleanup(&self, req: &HistoryCleanupRequest) -> Result<HistoryCleanupReport> {
+        let report = self.primary.cleanup(req).await?;
+        if !req.dry_run {
+            let _ = self.cache.cleanup(req).await;
+        }
+        Ok(report)
     }
 }
 
@@ -2607,6 +3069,8 @@ mod tests {
             parameters: vec![],
             history_target: None,
             history_tags: BTreeMap::new(),
+            history_group: None,
+            history_policy: None,
             members: vec![
                 UdtMember {
                     name: "ActTemp".into(),
@@ -2621,6 +3085,8 @@ mod tests {
                     history_enabled: true,
                     history_target: None,
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                 },
                 UdtMember {
                     name: "BurnerOn".into(),
@@ -2635,6 +3101,8 @@ mod tests {
                     history_enabled: true,
                     history_target: None,
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                 },
             ],
         }];
@@ -2705,6 +3173,8 @@ mod tests {
                 history_enabled: true,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
                 entity_path: Some("Plant/Paint/Oven/Zone1".into()),
                 member_name: Some("ActTemp".into()),
                 udt_name: Some("OvenZone".into()),
@@ -2724,6 +3194,8 @@ mod tests {
                 history_enabled: true,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
                 entity_path: Some("Plant/Paint/Oven/Zone1".into()),
                 member_name: Some("BurnerOn".into()),
                 udt_name: Some("OvenZone".into()),
@@ -2743,6 +3215,8 @@ mod tests {
                 history_enabled: true,
                 history_target: Some("st_analog".into()),
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
                 entity_path: None,
                 member_name: None,
                 udt_name: None,
@@ -3140,5 +3614,179 @@ mod tests {
         assert_eq!(qdb_pts[0].value, TagValue::F64(188.5));
 
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn memory_sink_cleanup_supports_dry_run_and_dirty_predicates() {
+        let sink = MemorySink::new();
+        sink.write_batch(&[
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Oven/Temp",
+                TagValue::F64(180.0),
+                1_000_000_000, // 1000ms (old)
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Oven/Temp",
+                TagValue::F64(185.0),
+                5_000_000_000, // 5000ms (good)
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Oven/Temp",
+                TagValue::F64(32767.0),
+                6_000_000_000, // 6000ms (sentinel)
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Oven/Temp",
+                TagValue::F64(999.0),
+                7_000_000_000, // 7000ms (out of range)
+                Quality::GOOD,
+            ),
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Oven/Temp",
+                TagValue::F64(186.0),
+                8_000_000_000, // 8000ms (bad quality)
+                Quality::BAD,
+            ),
+            HistoryPoint::new(
+                TagId::new(1),
+                "Plant/Oven/Temp",
+                TagValue::F64(f64::NAN),
+                9_000_000_000, // 9000ms (NaN)
+                Quality::GOOD,
+            ),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(sink.len(), 6);
+
+        let mut req = HistoryCleanupRequest {
+            tag_path: Some("Plant/Oven/Temp".into()),
+            from_ms: None,
+            to_ms: None,
+            before_ms: Some(2_000),
+            purge_bad_quality: true,
+            purge_non_finite: true,
+            valid_range: Some([0.0, 300.0]),
+            sentinel_values: vec![32767.0],
+            sentinel_epsilon: None,
+            dry_run: true,
+        };
+
+        // Dry run counts all 5 dirty/expired points without deleting anything
+        let dry = sink.cleanup(&req).await.unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.matched_points, 5);
+        assert_eq!(dry.deleted_points, 0);
+        assert_eq!(sink.len(), 6);
+
+        // Live cleanup removes the 5 bad/dirty/expired points, keeping only the clean 185.0 sample
+        req.dry_run = false;
+        let live = sink.cleanup(&req).await.unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.matched_points, 5);
+        assert_eq!(live.deleted_points, 5);
+        assert_eq!(sink.len(), 1);
+        let remaining = sink.query("Plant/Oven/Temp", None, None, 10);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].value, TagValue::F64(185.0));
+    }
+
+    #[tokio::test]
+    async fn tdengine_and_clickhouse_cleanup_generate_sql_for_dry_run_and_delete() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            // 1. TDengine dry-run SELECT COUNT(*)
+            // 2. TDengine live DELETE FROM
+            // 3. ClickHouse dry-run SELECT count()
+            // 4. ClickHouse live pre-count SELECT count()
+            // 5. ClickHouse live ALTER TABLE DELETE
+            for i in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                cap_srv.lock().push(raw);
+                let body = match i {
+                    0 => r#"{"code":0,"column_meta":[["count(*)",5,8]],"data":[[42]],"rows":1}"#,
+                    1 => r#"{"code":0,"column_meta":[],"data":[],"rows":42}"#,
+                    2 | 3 => "17\n",
+                    _ => "",
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let td = TdengineSink::new(TdengineConfig {
+            endpoint_url: format!("http://{addr}"),
+            database: "suremimi".into(),
+            super_table: "st_analog".into(),
+            ..TdengineConfig::default()
+        })
+        .unwrap();
+
+        let mut req = HistoryCleanupRequest {
+            tag_path: Some("Plant/Oven/Temp".into()),
+            from_ms: None,
+            to_ms: None,
+            before_ms: Some(1_700_000_000_000),
+            purge_bad_quality: true,
+            purge_non_finite: false,
+            valid_range: Some([0.0, 300.0]),
+            sentinel_values: vec![32767.0],
+            sentinel_epsilon: None,
+            dry_run: true,
+        };
+        let td_dry = td.cleanup(&req).await.unwrap();
+        assert_eq!(td_dry.matched_points, 42);
+        assert_eq!(td_dry.deleted_points, 0);
+
+        req.dry_run = false;
+        let td_live = td.cleanup(&req).await.unwrap();
+        assert_eq!(td_live.deleted_points, 42);
+
+        let ch = ClickHouseSink::new(ClickHouseConfig {
+            endpoint_url: format!("http://{addr}"),
+            database: "default".into(),
+            table: "suremimi_telemetry".into(),
+            ..ClickHouseConfig::default()
+        })
+        .unwrap();
+        req.dry_run = true;
+        let ch_dry = ch.cleanup(&req).await.unwrap();
+        assert_eq!(ch_dry.matched_points, 17);
+        assert_eq!(ch_dry.deleted_points, 0);
+
+        req.dry_run = false;
+        let ch_live = ch.cleanup(&req).await.unwrap();
+        assert_eq!(ch_live.deleted_points, 17);
+        assert_eq!(ch_live.executed_statements, 2);
+
+        srv.await.unwrap();
+        let reqs = captured.lock().clone();
+        assert!(reqs[0].contains("SELECT COUNT(*) FROM `suremimi`.`st_analog` WHERE"));
+        assert!(reqs[0].contains("quality"));
+        assert!(reqs[1].contains("DELETE FROM `suremimi`.`st_analog` WHERE"));
+        assert!(reqs[2].contains("SELECT%20count") && reqs[2].contains("suremimi_telemetry"));
+        assert!(reqs[4].contains("ALTER%20TABLE") && reqs[4].contains("DELETE%20WHERE"));
     }
 }

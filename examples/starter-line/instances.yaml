@@ -1,8 +1,8 @@
-# Concrete UNS instances expanded from `udts.yaml`.
+# Concrete UNS instances expanded from canonical `ontology/*.ontology.yaml` definitions.
 # All parameter values must be YAML strings.
 
 - base_path: "Plant/Weld/Line01/St01/Rob01"
-  udt_name: "WeldRobot"
+  ontology_type: "WeldRobot"
   device: "PLC_WELD_L1"
   parameters:
     db: "101"
@@ -10,7 +10,7 @@
     line: "Line01"
 
 - base_path: "Plant/Weld/Line01/St01/Rob02"
-  udt_name: "WeldRobot"
+  ontology_type: "WeldRobot"
   device: "PLC_WELD_L1"
   parameters:
     db: "102"
@@ -18,7 +18,7 @@
     line: "Line01"
 
 - base_path: "Plant/Paint/Oven/Zone1"
-  udt_name: "OvenZone"
+  ontology_type: "OvenZone"
   device: "OPCUA_PAINT_01"
   parameters:
     zone: "1"
@@ -26,7 +26,7 @@
     zone: "Zone1"
 
 - base_path: "Plant/Paint/Oven/Zone2"
-  udt_name: "OvenZone"
+  ontology_type: "OvenZone"
   device: "OPCUA_PAINT_01"
   parameters:
     zone: "2"

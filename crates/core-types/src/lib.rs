@@ -12,7 +12,9 @@ pub use config::{
 };
 pub use quality::Quality;
 pub use runtime::{
-    ClickHouseRuntimeConfig, DeviceOverride, HistorianRuntimeConfig, HistoryRouteRule,
+    ClickHouseRuntimeConfig, DeviceOverride, DirtyDataAction, DirtyDataPolicyConfig,
+    DirtyQualityPolicy, HistorianRuntimeConfig, HistoryCleanupPolicyConfig, HistoryDeadbandMode,
+    HistoryGroupConfig, HistoryPolicyOverride, HistoryRouteRule, HistoryStorageMode,
     InfluxDbRuntimeConfig, MqttRuntimeConfig, NarrowValueSchema, NodeRuntimeConfig,
     ProfileOverlayConfig, QuestDbRuntimeConfig, RuntimeConfig, ServerRuntimeConfig,
     SuperTableMode, TagOverride, TdengineRuntimeConfig, TdengineSuperTableSpec,

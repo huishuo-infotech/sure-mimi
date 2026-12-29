@@ -13,6 +13,14 @@ use crate::memory_tags::{
     SingleMemoryWrite, TagKind,
 };
 use crate::prometheus::{render_prometheus_metrics, PROMETHEUS_CONTENT_TYPE};
+use crate::runtime_control::{
+    apply_runtime_config_update, build_runtime_config_view, export_effective_config,
+    get_historian_groups, get_tcp_protocols_view, patch_tags_config, sync_historian_tag_policies,
+    test_historian_connection, test_mqtt_from_request, update_historian_groups,
+    update_tcp_protocols, HistorianTestRequest, MqttTestRequest, PatchTagsConfigRequest,
+    ScanClassesResponse, UpdateHistorianGroupsRequest, UpdateRuntimeConfigRequest,
+    UpdateScanClassesRequest, UpdateTcpProtocolsRequest,
+};
 use crate::scripts::{
     DryRunScriptRequest, ListScriptsResponse, ScriptError, UpsertScriptRequest,
     MAX_SCRIPT_TRIGGER_DEPTH, SCRIPT_LOG_CAPACITY,
@@ -24,14 +32,17 @@ use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use suremimi_core_types::{DataType, OntologyObjectTypeConfig, Quality, TagId, TagValue, UdtDefinition, Vtq};
-use suremimi_historian::{DownsampleMode, HistoryQueryRequest, HistorySink, SdtConfig};
+use suremimi_historian::{
+    DownsampleMode, HistoryCleanupRequest, HistoryQueryRequest, HistorySink, SanitizerCounters,
+    SdtConfig,
+};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use tracing::{debug, warn};
@@ -51,14 +62,35 @@ pub fn build_router(state: CollectorState) -> Router {
         .route("/api/v1/drivers/{*id}", delete(delete_driver_handler))
         .route("/api/v1/historian/stats", get(historian_stats_handler))
         .route("/api/v1/historian/query", get(historian_query_handler))
+        .route("/api/v1/historian/test", post(historian_test_handler))
+        .route(
+            "/api/v1/historian/groups",
+            get(get_historian_groups_handler).put(put_historian_groups_handler),
+        )
+        .route("/api/v1/historian/cleanup", post(historian_cleanup_handler))
+        .route("/api/v1/mqtt/test", post(mqtt_test_handler))
+        .route(
+            "/api/v1/runtime/config",
+            get(get_runtime_config_handler).put(put_runtime_config_handler),
+        )
+        .route(
+            "/api/v1/tcp-protocols",
+            get(get_tcp_protocols_handler).put(put_tcp_protocols_handler),
+        )
+        .route(
+            "/api/v1/scan-classes",
+            get(get_scan_classes_handler).put(put_scan_classes_handler),
+        )
         .route("/api/v1/config/reload", post(config_reload_handler))
+        .route("/api/v1/config/export", get(config_export_handler))
         // SureCore Control Plane sync receiver
         .route("/api/v1/sync/apply", post(sync_apply_handler))
         .route("/api/v1/sync/status", get(sync_status_handler))
-        // Tags read, write & browse
+        // Tags read, write, config & browse
         .route("/api/v1/tags", get(list_tags_handler))
         .route("/api/v1/tags/read", post(read_tags_handler))
         .route("/api/v1/tags/write", post(write_tag_handler))
+        .route("/api/v1/tags/config", patch(patch_tags_config_handler))
         .route("/api/v1/tags/{*id}", get(get_tag_handler))
         // Script Memory Tags
         .route(
@@ -157,7 +189,7 @@ async fn api_auth_middleware(
     request: Request,
     next: Next,
 ) -> Response {
-    if state.api_token.is_none() || request.method() == Method::OPTIONS {
+    if !state.has_api_token() || request.method() == Method::OPTIONS {
         return next.run(request).await;
     }
 
@@ -290,7 +322,7 @@ async fn health_handler(State(state): State<CollectorState>) -> Json<HealthRespo
     let (device_tag_count, memory_tag_count, derived_tag_count) = state.tag_kind_counts();
     let total_tags = device_tag_count + memory_tag_count + derived_tag_count;
     let historian_records_saved = state.historian_records_saved();
-    let historian = if let Some(hist) = &state.historian {
+    let historian = if let Some(hist) = state.active_historian() {
         let m = hist.metrics();
         HealthHistorianSummary {
             enabled: true,
@@ -304,17 +336,18 @@ async fn health_handler(State(state): State<CollectorState>) -> Json<HealthRespo
             wal_segment_count: 0,
         }
     };
+    let ident = state.identity_snapshot();
 
     Json(HealthResponse {
         status: "ok".to_string(),
         service: "suremimi-collector".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        instance_id: state.identity.instance_id.clone(),
-        display_name: state.identity.display_name.clone(),
-        role: state.identity.role.clone(),
-        site: state.identity.site.clone(),
-        workshop: state.identity.workshop.clone(),
-        bind_addr: state.identity.bind_addr.clone(),
+        instance_id: ident.instance_id,
+        display_name: ident.display_name,
+        role: ident.role,
+        site: ident.site,
+        workshop: ident.workshop,
+        bind_addr: ident.bind_addr,
         ws_endpoint: "/ws/v1/tags".to_string(),
         tags_endpoint: "/api/v1/tags".to_string(),
         uptime_ms,
@@ -388,12 +421,15 @@ pub struct HistorianStatsResponse {
     pub sink_failures: u64,
     pub wal_pending_frames: u64,
     pub wal_segment_count: usize,
+    #[serde(default)]
+    pub sanitizer: SanitizerCounters,
 }
 
 async fn historian_stats_handler(
     State(state): State<CollectorState>,
 ) -> Json<HistorianStatsResponse> {
-    if let Some(hist) = &state.historian {
+    let (sink, sink_target) = state.historian_sink_meta();
+    if let Some(hist) = state.active_historian() {
         let m = hist.metrics();
         let wal_pending_bytes = if m.wal.pending_frames > 0 {
             m.wal.total_bytes
@@ -407,8 +443,8 @@ async fn historian_stats_handler(
         };
         Json(HistorianStatsResponse {
             enabled: true,
-            sink: state.historian_sink_name.clone(),
-            sink_target: state.historian_sink_target.clone(),
+            sink,
+            sink_target,
             points_ingested: m.ingested_points,
             points_archived: m.archived_points,
             compression_ratio,
@@ -417,6 +453,7 @@ async fn historian_stats_handler(
             sink_failures: m.failed_batches,
             wal_pending_frames: m.wal.pending_frames,
             wal_segment_count: m.wal.segment_count,
+            sanitizer: m.sanitizer,
         })
     } else {
         Json(HistorianStatsResponse {
@@ -431,6 +468,7 @@ async fn historian_stats_handler(
             sink_failures: 0,
             wal_pending_frames: 0,
             wal_segment_count: 0,
+            sanitizer: SanitizerCounters::default(),
         })
     }
 }
@@ -554,10 +592,12 @@ async fn historian_query_handler(
         bucket_ms: query.bucket_ms,
     };
 
-    let sink = state.historian_sink_name.clone();
-    let (raw_points, query_source, note) = if let Some(reader) = state.history_reader.as_ref() {
+    let (sink, sink_target) = state.historian_sink_meta();
+    let active_reader = state.active_history_reader();
+    let active_mem = state.active_history_sink();
+    let (raw_points, query_source, note) = if let Some(reader) = active_reader.as_ref() {
         reader.query_with_source(&req, prefer_cache).await
-    } else if let Some(mem) = state.history_sink.as_ref() {
+    } else if let Some(mem) = active_mem.as_ref() {
         let pts = mem.query_history(&req).await.unwrap_or_default();
         let is_external_tsdb = sink != "memory";
         let qsrc = if is_external_tsdb {
@@ -589,7 +629,7 @@ async fn historian_query_handler(
             tag_path,
             tag_id,
             sink,
-            sink_target: state.historian_sink_target.clone(),
+            sink_target,
             query_source,
             downsample: downsample.as_str().to_string(),
             note,
@@ -723,6 +763,9 @@ fn is_supported_sync_scope(scope: &str) -> bool {
             | "derived-tags"
             | "derived_rules"
             | "derived-rules"
+            | "runtime"
+            | "historian"
+            | "mqtt"
             | "collector"
             | "mimi"
             | "all"
@@ -749,7 +792,7 @@ async fn sync_apply_handler(
 
     if !is_supported_sync_scope(&scope) {
         let reason = format!(
-            "scope `{scope}` is not handled by SureMimi collector nodes; supported scopes: tags, memory_tags, derived_tags, derived_rules, tag_configs, collector, all"
+            "scope `{scope}` is not handled by SureMimi collector nodes; supported scopes: tags, memory_tags, derived_tags, derived_rules, tag_configs, runtime, historian, mqtt, collector, all"
         );
         warn!(
             scope = %scope,
@@ -765,7 +808,7 @@ async fn sync_apply_handler(
                 applied: false,
                 status: "unsupported_scope".to_string(),
                 reason: Some(reason.clone()),
-                instance_id: state.identity.instance_id.clone(),
+                instance_id: state.identity_snapshot().instance_id,
                 scope: scope.clone(),
                 applied_revision: req.manifest_revision,
                 dry_run: req.dry_run,
@@ -797,7 +840,7 @@ async fn sync_apply_handler(
                                 item.record_history,
                             ) {
                                 if let (Some(dev), Some(hist)) =
-                                    (item.sdt_deviation, &state.historian)
+                                    (item.sdt_deviation, state.active_historian())
                                 {
                                     hist.configure_tag_sdt(
                                         tag_id,
@@ -876,11 +919,12 @@ async fn sync_apply_handler(
                                     );
                                 }
                             }
+                            let active_hist = state.active_historian();
                             if let Err(err) = state.derived_engine.upsert_rule_with_hub(
                                 rule,
                                 &state.tag_engine,
                                 &state.memory_tags,
-                                state.historian.as_deref(),
+                                active_hist.as_deref(),
                                 Some(&state.subscription_hub),
                             ) {
                                 return api_error(
@@ -896,6 +940,28 @@ async fn sync_apply_handler(
                     return api_error(
                         StatusCode::BAD_REQUEST,
                         format!("invalid snapshot.derivedTags payload: {err}"),
+                    );
+                }
+            }
+        }
+
+        // Optionally apply declarative runtime / historian / mqtt block bundled inside `snapshot`.
+        if let Some(rt_val) = obj.get("runtime") {
+            match serde_json::from_value::<UpdateRuntimeConfigRequest>(rt_val.clone()) {
+                Ok(rt_req) => {
+                    if !req.dry_run {
+                        if let Err(err) = apply_runtime_config_update(&state, rt_req).await {
+                            return api_error(
+                                StatusCode::BAD_REQUEST,
+                                format!("failed to apply runtime config from sync snapshot: {err}"),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid snapshot.runtime payload: {err}"),
                     );
                 }
             }
@@ -930,7 +996,7 @@ async fn sync_apply_handler(
                 "applied".to_string()
             },
             reason: None,
-            instance_id: state.identity.instance_id.clone(),
+            instance_id: state.identity_snapshot().instance_id,
             scope,
             applied_revision: req.manifest_revision,
             dry_run: req.dry_run,
@@ -942,7 +1008,7 @@ async fn sync_apply_handler(
 
 async fn sync_status_handler(State(state): State<CollectorState>) -> Json<SyncStatusResponse> {
     Json(SyncStatusResponse {
-        instance_id: state.identity.instance_id.clone(),
+        instance_id: state.identity_snapshot().instance_id,
         applied_revisions: state.applied_revisions_snapshot(),
     })
 }
@@ -957,6 +1023,8 @@ struct ListTagsQuery {
     prefix: String,
     #[serde(default = "default_tags_limit")]
     limit: usize,
+    #[serde(default)]
+    offset: usize,
     #[serde(default = "default_kind_all")]
     kind: String,
 }
@@ -989,6 +1057,14 @@ pub struct TagEntry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ListTagsResponse {
     pub tags: Vec<TagEntry>,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: usize,
+    #[serde(default)]
+    pub has_more: bool,
 }
 
 pub(crate) fn resolve_tag_unit_and_alias(
@@ -1063,7 +1139,7 @@ fn build_tag_entry(state: &CollectorState, tag_id: TagId, path: String) -> Optio
         tag_id,
         path,
         kind,
-        instance_id: state.identity.instance_id.clone(),
+        instance_id: state.identity_snapshot().instance_id,
         data_type,
         value,
         quality,
@@ -1094,27 +1170,46 @@ async fn list_tags_handler(
     };
 
     let limit = query.limit.clamp(1, 10_000);
-    // Browse up to total tag count when filtering by kind (or offset disabled tags) so sparse virtual tags are never missed.
-    let scan_limit = if kind_filter.is_some() {
-        state.tag_engine.tag_count().max(limit)
-    } else {
-        limit.saturating_add(state.memory_tags.disabled_count())
-    };
-    let matches = state.tag_engine.browse_prefix(&query.prefix, scan_limit);
-    let mut tags = Vec::with_capacity(limit.min(matches.len()));
+    let offset = query.offset;
+    let total_registered = state.tag_engine.tag_count();
+    let matches = state
+        .tag_engine
+        .browse_prefix(&query.prefix, total_registered.max(limit));
 
+    let mut total = 0usize;
+    let mut tags = Vec::with_capacity(limit.min(matches.len()));
     for (tag_id, path) in matches {
-        if tags.len() >= limit {
-            break;
+        let mem_meta = state.memory_tags.get_by_id(tag_id);
+        if mem_meta.as_ref().is_some_and(|m| m.disabled) {
+            continue;
         }
-        if let Some(entry) = build_tag_entry(&state, tag_id, path) {
-            if kind_filter.map(|k| entry.kind == k).unwrap_or(true) {
+        let kind = mem_meta
+            .as_ref()
+            .map(|m| m.kind)
+            .unwrap_or(TagKind::Device);
+        if kind_filter.is_some_and(|k| kind != k) {
+            continue;
+        }
+        if total >= offset && tags.len() < limit {
+            if let Some(entry) = build_tag_entry(&state, tag_id, path) {
                 tags.push(entry);
             }
         }
+        total += 1;
     }
 
-    (StatusCode::OK, Json(ListTagsResponse { tags })).into_response()
+    let has_more = offset.saturating_add(tags.len()) < total;
+    (
+        StatusCode::OK,
+        Json(ListTagsResponse {
+            tags,
+            total,
+            offset,
+            limit,
+            has_more,
+        }),
+    )
+        .into_response()
 }
 
 async fn get_tag_handler(
@@ -1177,7 +1272,7 @@ async fn read_tags_handler(
                 tag_id,
                 path,
                 kind,
-                instance_id: state.identity.instance_id.clone(),
+                instance_id: state.identity_snapshot().instance_id,
                 vtq,
                 unit,
                 alias,
@@ -1253,7 +1348,7 @@ async fn write_tag_handler(
     State(state): State<CollectorState>,
     Json(req): Json<WriteTagRequest>,
 ) -> Response {
-    if state.read_only {
+    if state.is_read_only() {
         return api_error(
             StatusCode::FORBIDDEN,
             "southbound tag writes are disabled (--read-only mode)",
@@ -1450,7 +1545,7 @@ async fn declare_memory_tag_handler(
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
 
-    if let (Some(dev), Some(hist)) = (req.sdt_deviation, &state.historian) {
+    if let (Some(dev), Some(hist)) = (req.sdt_deviation, state.active_historian()) {
         hist.configure_tag_sdt(
             tag_id,
             SdtConfig {
@@ -1730,11 +1825,12 @@ async fn upsert_derived_tag_handler(
         }
     }
 
+    let active_hist = state.active_historian();
     match state.derived_engine.upsert_rule_with_hub(
         req,
         &state.tag_engine,
         &state.memory_tags,
-        state.historian.as_deref(),
+        active_hist.as_deref(),
         Some(&state.subscription_hub),
     ) {
         Ok(view) => {
@@ -2513,9 +2609,20 @@ async fn instantiate_ontology_handler(
                     .write_value(tag_id, &val, now, Quality::UNCERTAIN_INITIAL);
             }
         }
+        if member.history_group.is_some() || member.history_policy.is_some() {
+            let mut ov = state.tag_config_overrides.write();
+            let entry = ov.entry(full_path.clone()).or_default();
+            if let Some(ref g) = member.history_group {
+                entry.history_group = Some(g.clone());
+            }
+            if let Some(ref hp) = member.history_policy {
+                entry.history_policy = Some(hp.clone());
+            }
+        }
         tags_created.push(full_path);
     }
 
+    sync_historian_tag_policies(&state);
     state.persist_state();
 
     (
@@ -2527,4 +2634,133 @@ async fn instantiate_ontology_handler(
         }),
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic Runtime Config, Historian/MQTT Probes, TCP Protocols, Scan Classes & Tag Overrides
+// ---------------------------------------------------------------------------
+
+async fn get_runtime_config_handler(State(state): State<CollectorState>) -> Response {
+    (StatusCode::OK, Json(build_runtime_config_view(&state))).into_response()
+}
+
+async fn put_runtime_config_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<UpdateRuntimeConfigRequest>,
+) -> Response {
+    match apply_runtime_config_update(&state, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn historian_test_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<HistorianTestRequest>,
+) -> Response {
+    let result = test_historian_connection(&state, req).await;
+    (StatusCode::OK, Json(result)).into_response()
+}
+
+async fn get_historian_groups_handler(State(state): State<CollectorState>) -> Response {
+    (StatusCode::OK, Json(get_historian_groups(&state))).into_response()
+}
+
+async fn put_historian_groups_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<UpdateHistorianGroupsRequest>,
+) -> Response {
+    match update_historian_groups(&state, req).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn historian_cleanup_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<HistoryCleanupRequest>,
+) -> Response {
+    if !req.has_any_predicate() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "at least one cleanup predicate is required (before_ms, purge_bad_quality, purge_non_finite, valid_range, sentinel_values, or tag_path + from_ms + to_ms)",
+        );
+    }
+    let Some(hist) = state.active_historian() else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "historian pipeline is not enabled on this SureMimi node",
+        );
+    };
+    match hist.cleanup_history(&req).await {
+        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+    }
+}
+
+async fn mqtt_test_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<MqttTestRequest>,
+) -> Response {
+    let result = test_mqtt_from_request(&state, req).await;
+    (StatusCode::OK, Json(result)).into_response()
+}
+
+async fn get_tcp_protocols_handler(State(state): State<CollectorState>) -> Response {
+    (StatusCode::OK, Json(get_tcp_protocols_view(&state, false))).into_response()
+}
+
+async fn put_tcp_protocols_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<UpdateTcpProtocolsRequest>,
+) -> Response {
+    match update_tcp_protocols(&state, req).await {
+        Ok(view) => (StatusCode::OK, Json(view)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn get_scan_classes_handler(State(state): State<CollectorState>) -> Response {
+    let scan_classes = state.scan_classes.read().clone();
+    (StatusCode::OK, Json(ScanClassesResponse { scan_classes })).into_response()
+}
+
+async fn put_scan_classes_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<UpdateScanClassesRequest>,
+) -> Response {
+    for sc in &req.scan_classes {
+        if sc.name.trim().is_empty() {
+            return api_error(StatusCode::BAD_REQUEST, "scan_class `name` cannot be empty");
+        }
+        if sc.interval_ms < 10 {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                format!("scan_class `{}` interval_ms must be >= 10", sc.name),
+            );
+        }
+    }
+    *state.scan_classes.write() = req.scan_classes.clone();
+    state.schedule_persist_state();
+    (
+        StatusCode::OK,
+        Json(ScanClassesResponse {
+            scan_classes: req.scan_classes,
+        }),
+    )
+        .into_response()
+}
+
+async fn patch_tags_config_handler(
+    State(state): State<CollectorState>,
+    Json(req): Json<PatchTagsConfigRequest>,
+) -> Response {
+    match patch_tags_config(&state, req).await {
+        Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
+        Err(err) => api_error(StatusCode::BAD_REQUEST, err),
+    }
+}
+
+async fn config_export_handler(State(state): State<CollectorState>) -> Response {
+    (StatusCode::OK, Json(export_effective_config(&state))).into_response()
 }

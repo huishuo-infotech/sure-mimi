@@ -1,6 +1,6 @@
 //! Declarative Git-first configuration schemas for SureMimi projects, UDTs, tags, and devices.
 
-use crate::{DataType, RuntimeConfig, TagOverride, TagValue};
+use crate::{DataType, HistoryPolicyOverride, RuntimeConfig, TagOverride, TagValue};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -89,6 +89,12 @@ pub struct UdtMember {
     /// Optional per-member metadata tags attached when archiving to time-series sinks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history_tags: BTreeMap<String, String>,
+    /// Optional named historical storage group (`historian.groups[].name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_group: Option<String>,
+    /// Optional per-member historian policy override (mode, frequency, deadband, min_change, max_gap, dirty_data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_policy: Option<HistoryPolicyOverride>,
 }
 
 fn default_scan_class() -> String {
@@ -109,14 +115,20 @@ pub struct UdtDefinition {
     /// Optional default metadata tags inherited by all instances/members of this UDT.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history_tags: BTreeMap<String, String>,
+    /// Optional default historical storage group inherited by all members of this UDT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_group: Option<String>,
+    /// Optional default historian policy override inherited by all members of this UDT.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_policy: Option<HistoryPolicyOverride>,
     pub members: Vec<UdtMember>,
 }
 
-/// Concrete instantiation of a UDT or unified Ontology ObjectType at a UNS base path.
+/// Concrete instantiation of a unified Ontology ObjectType at a UNS base path.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UdtInstanceConfig {
     pub base_path: String,
-    #[serde(alias = "ontology_type", alias = "ontologyType")]
+    #[serde(rename = "ontology_type", alias = "udt_name", alias = "ontologyType")]
     pub udt_name: String,
     #[serde(default)]
     pub device: Option<String>,
@@ -128,6 +140,12 @@ pub struct UdtInstanceConfig {
     /// Optional per-instance metadata tags (merged over UDT/Ontology tags; supports `{{param}}` templates).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history_tags: BTreeMap<String, String>,
+    /// Optional per-instance historical storage group overriding the UDT/Ontology default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_group: Option<String>,
+    /// Optional per-instance historian policy override merged over the UDT/Ontology default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_policy: Option<HistoryPolicyOverride>,
 }
 
 /// Property definition inside a unified `*.ontology.yaml` (`sureaugen.ontology/v1` `ObjectType`).
@@ -163,6 +181,10 @@ pub struct OntologyPropertyConfig {
     pub history_target: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", alias = "history_tags")]
     pub history_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "history_group")]
+    pub history_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "history_policy")]
+    pub history_policy: Option<HistoryPolicyOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
 }
@@ -218,6 +240,10 @@ pub struct OntologyObjectTypeConfig {
     pub history_target: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", alias = "history_tags")]
     pub history_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "history_group")]
+    pub history_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "history_policy")]
+    pub history_policy: Option<HistoryPolicyOverride>,
     #[serde(default)]
     pub properties: Vec<OntologyPropertyConfig>,
     #[serde(default)]
@@ -233,6 +259,49 @@ fn default_ontology_kind() -> String {
 }
 
 impl OntologyObjectTypeConfig {
+    /// Elevate a legacy `UdtDefinition` (from read-only backward-compat `udts.yaml`) into the
+    /// canonical unified Equipment Ontology `ObjectType` (`sureaugen.ontology/v1`).
+    pub fn from_legacy_udt(udt: &UdtDefinition) -> Self {
+        let mut properties = Vec::with_capacity(udt.members.len());
+        for m in &udt.members {
+            properties.push(OntologyPropertyConfig {
+                key: m.name.clone(),
+                label: None,
+                path: Some(m.name.clone()),
+                data_type: m.data_type,
+                unit: m.unit.clone(),
+                role: None,
+                writable: m.writable,
+                source_address_template: m.source_address_template.clone(),
+                expression: m.expression.clone(),
+                deadband_mode: m.deadband_mode,
+                deadband_value: m.deadband_value,
+                scan_class: m.scan_class.clone(),
+                history_enabled: m.history_enabled,
+                history_target: m.history_target.clone(),
+                history_tags: m.history_tags.clone(),
+                history_group: m.history_group.clone(),
+                history_policy: m.history_policy.clone(),
+                fallback: None,
+            });
+        }
+        Self {
+            api_version: default_ontology_api_version(),
+            kind: default_ontology_kind(),
+            id: udt.name.clone(),
+            name: Some(udt.name.clone()),
+            group: None,
+            description: udt.description.clone(),
+            parameters: udt.parameters.clone(),
+            history_target: udt.history_target.clone(),
+            history_tags: udt.history_tags.clone(),
+            history_group: udt.history_group.clone(),
+            history_policy: udt.history_policy.clone(),
+            properties,
+            actions: Vec::new(),
+        }
+    }
+
     /// Convert this unified Ontology ObjectType's OT data contract (`properties` + `actions`)
     /// into a standard SureMimi [`UdtDefinition`] for tag expansion and historian super-table routing.
     pub fn into_udt_definition(&self) -> UdtDefinition {
@@ -266,6 +335,8 @@ impl OntologyObjectTypeConfig {
                 history_enabled: p.history_enabled,
                 history_target: p.history_target.clone(),
                 history_tags: p.history_tags.clone(),
+                history_group: p.history_group.clone(),
+                history_policy: p.history_policy.clone(),
             });
         }
 
@@ -300,6 +371,8 @@ impl OntologyObjectTypeConfig {
                 history_enabled: false,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
             });
         }
 
@@ -309,6 +382,8 @@ impl OntologyObjectTypeConfig {
             parameters: self.parameters.clone(),
             history_target: self.history_target.clone(),
             history_tags: self.history_tags.clone(),
+            history_group: self.history_group.clone(),
+            history_policy: self.history_policy.clone(),
             members,
         }
     }
@@ -343,6 +418,12 @@ pub struct TagDefinition {
     /// Optional metadata tags forwarded to time-series sinks (TDengine `TAGS` / ILP tags).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history_tags: BTreeMap<String, String>,
+    /// Optional named historical storage group (`historian.groups[].name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_group: Option<String>,
+    /// Optional per-tag historian policy override (mode, frequency, deadband, min_change, max_gap, dirty_data).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_policy: Option<HistoryPolicyOverride>,
     /// Populated during UDT expansion: parent entity UNS base path (used for wide super-table sub-tables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_path: Option<String>,

@@ -1,0 +1,52 @@
+apiVersion: sureaugen.ontology/v1
+kind: ObjectType
+id: WeldRobot
+name: 6-Axis Spot Welding Robot
+description: 6-axis spot welding robot telemetry ontology (S7CommPlus symbolic)
+parameters:
+  - db
+history_group: process_onchange
+properties:
+  - key: Current
+    dataType: f64
+    unit: A
+    deadbandMode: absolute
+    deadbandValue: 0.2
+    scanClass: fast_100ms
+    sourceAddressTemplate: "sym:DB_{{db}}.WeldCurrent"
+    writable: false
+    historyEnabled: true
+    historyPolicy:
+      deadband_mode: sdt
+      deadband_value: 0.2
+      min_change: 0.1
+      dirty_data:
+        valid_range: [0.0, 50.0]
+  - key: Voltage
+    dataType: f64
+    unit: V
+    deadbandMode: absolute
+    deadbandValue: 0.1
+    scanClass: fast_100ms
+    sourceAddressTemplate: "sym:DB_{{db}}.WeldVoltage"
+    writable: false
+    historyEnabled: true
+    historyPolicy:
+      dirty_data:
+        valid_range: [0.0, 100.0]
+  - key: CycleDone
+    dataType: bool
+    deadbandMode: none
+    deadbandValue: 0.0
+    scanClass: fast_100ms
+    sourceAddressTemplate: "sym:DB_{{db}}.CycleDone"
+    writable: false
+    historyEnabled: true
+  - key: FaultCode
+    dataType: i32
+    deadbandMode: none
+    deadbandValue: 0.0
+    scanClass: default_1000ms
+    sourceAddressTemplate: "sym:DB_{{db}}.FaultCode"
+    writable: false
+    historyEnabled: true

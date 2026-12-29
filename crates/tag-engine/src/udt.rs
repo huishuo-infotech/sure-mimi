@@ -63,11 +63,16 @@ fn substitute_template(template: &str, params: &BTreeMap<String, String>) -> Str
 
 /// Expand all UDT instances and standalone tags in a `ProjectConfig` into concrete `TagDefinition`s.
 pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>, TagEngineError> {
-    let udt_map: FxHashMap<&str, &UdtDefinition> = project
-        .udts
-        .iter()
-        .map(|u| (u.name.as_str(), u))
-        .collect();
+    // Unified Equipment Ontology (`ontology_types`) is the canonical modeling source of truth;
+    // legacy programmatic `udts` remain supported as a fallback when not already defined by ontology.
+    let mut compiled_map: FxHashMap<String, UdtDefinition> = FxHashMap::default();
+    for u in &project.udts {
+        compiled_map.insert(u.name.clone(), u.clone());
+    }
+    for ot in &project.ontology_types {
+        let compiled = ot.into_udt_definition();
+        compiled_map.insert(compiled.name.clone(), compiled);
+    }
 
     let mut seen_paths: FxHashSet<String> = FxHashSet::default();
     let mut out = Vec::with_capacity(
@@ -75,7 +80,7 @@ pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>
     );
 
     for inst in &project.udt_instances {
-        let udt = udt_map
+        let udt = compiled_map
             .get(inst.udt_name.as_str())
             .ok_or_else(|| TagEngineError::UdtNotFound(inst.udt_name.clone()))?;
 
@@ -102,6 +107,28 @@ pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>
                 .or_else(|| inst.history_target.clone())
                 .or_else(|| udt.history_target.clone());
 
+            let history_group = member
+                .history_group
+                .clone()
+                .or_else(|| inst.history_group.clone())
+                .or_else(|| udt.history_group.clone());
+
+            let mut merged_policy = suremimi_core_types::HistoryPolicyOverride::default();
+            if let Some(p) = &udt.history_policy {
+                merged_policy.merge_from(p);
+            }
+            if let Some(p) = &inst.history_policy {
+                merged_policy.merge_from(p);
+            }
+            if let Some(p) = &member.history_policy {
+                merged_policy.merge_from(p);
+            }
+            let history_policy = if merged_policy.is_empty() {
+                None
+            } else {
+                Some(merged_policy)
+            };
+
             let mut history_tags = BTreeMap::new();
             for (k, v) in &udt.history_tags {
                 history_tags.insert(k.clone(), substitute_template(v, &inst.parameters));
@@ -127,6 +154,8 @@ pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>
                 history_enabled: member.history_enabled,
                 history_target,
                 history_tags,
+                history_group,
+                history_policy,
                 entity_path: Some(base.to_string()),
                 member_name: Some(member.name.clone()),
                 udt_name: Some(udt.name.clone()),
@@ -180,6 +209,13 @@ fn apply_tag_override(tag: &mut TagDefinition, ov: &TagOverride) {
     }
     for (k, v) in &ov.history_tags {
         tag.history_tags.insert(k.clone(), v.clone());
+    }
+    if ov.history_group.is_some() {
+        tag.history_group = ov.history_group.clone();
+    }
+    if let Some(ov_pol) = &ov.history_policy {
+        let pol = tag.history_policy.get_or_insert_with(Default::default);
+        pol.merge_from(ov_pol);
     }
     if ov.initial_value.is_some() {
         tag.initial_value = ov.initial_value.clone();
@@ -257,6 +293,8 @@ mod tests {
             parameters: vec!["db".into()],
             history_target: Some("st_weld_robot".into()),
             history_tags: BTreeMap::from([("cell".into(), "DB{{db}}".into())]),
+            history_group: None,
+            history_policy: None,
             members: vec![
                 UdtMember {
                     name: "Current".into(),
@@ -271,6 +309,8 @@ mod tests {
                     history_enabled: true,
                     history_target: None,
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                 },
                 UdtMember {
                     name: "Fault".into(),
@@ -285,6 +325,8 @@ mod tests {
                     history_enabled: true,
                     history_target: Some("st_discrete".into()),
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                 },
             ],
         });
@@ -298,6 +340,8 @@ mod tests {
             parameters: params,
             history_target: None,
             history_tags: BTreeMap::from([("line".into(), "L1".into())]),
+            history_group: None,
+            history_policy: None,
         });
 
         let tags = expand_project_tags(&project).unwrap();
@@ -333,6 +377,8 @@ mod tests {
             history_enabled: true,
             history_target: None,
             history_tags: BTreeMap::new(),
+            history_group: None,
+            history_policy: None,
             entity_path: None,
             member_name: None,
             udt_name: None,
@@ -352,6 +398,8 @@ mod tests {
             history_enabled: true,
             history_target: None,
             history_tags: BTreeMap::new(),
+            history_group: None,
+            history_policy: None,
             entity_path: None,
             member_name: None,
             udt_name: None,
@@ -382,6 +430,8 @@ mod tests {
             history_enabled: false,
             history_target: None,
             history_tags: BTreeMap::new(),
+            history_group: None,
+            history_policy: None,
             entity_path: None,
             member_name: None,
             udt_name: None,

@@ -186,9 +186,15 @@ pub struct TdengineSuperTableSpec {
     /// Column schema specialization when `mode == narrow`.
     #[serde(default, alias = "schema")]
     pub value_schema: NarrowValueSchema,
-    /// Optional UDT name for `wide` mode: auto-derives columns from UDT members when `columns` is empty
-    /// and automatically routes instances of this UDT unless overridden.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional Ontology type ID for `wide` mode: auto-derives columns from Ontology properties when
+    /// `columns` is empty and automatically routes instances of this Ontology type unless overridden.
+    #[serde(
+        default,
+        rename = "ontology_type",
+        alias = "udt_name",
+        alias = "ontologyType",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub udt_name: Option<String>,
     /// Explicit wide-table column definitions (optional if `udt_name` is set).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -207,8 +213,14 @@ pub struct TdengineSuperTableSpec {
 /// Declarative routing rule mapping tags to a target super-table (TDengine) or measurement (QuestDB/InfluxDB).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HistoryRouteRule {
-    /// Optional exact UDT name match (e.g. `OvenZone`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Optional exact Ontology type ID match (e.g. `OvenZone`; accepts legacy alias `match_udt`).
+    #[serde(
+        default,
+        rename = "match_ontology",
+        alias = "match_udt",
+        alias = "matchOntology",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub match_udt: Option<String>,
     /// Optional UNS glob pattern supporting `*` (single segment) and `**` (recursive segments).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -502,6 +514,306 @@ impl ClickHouseRuntimeConfig {
     }
 }
 
+/// Historical storage acquisition mode for a history group or tag.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryStorageMode {
+    /// Archive when value or quality changes (filtered by deadband/SDT/min_change/min_interval),
+    /// backed by a background max-gap keep-alive watchdog.
+    #[default]
+    #[serde(alias = "onchange", alias = "OnChange", alias = "ON_CHANGE", alias = "cov")]
+    OnChange,
+    /// Archive on fixed group timer ticks (`sample_interval_ms`) aligned to the clock grid.
+    #[serde(alias = "group", alias = "scheduled", alias = "Periodic", alias = "PERIODIC")]
+    Periodic,
+    /// Archive both on-change events AND aligned periodic group ticks.
+    #[serde(alias = "Hybrid", alias = "HYBRID", alias = "both")]
+    Hybrid,
+}
+
+/// Historian-layer deadband / compression algorithm (decoupled from real-time TagEngine RBE).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryDeadbandMode {
+    /// No deadband compression (still respects `min_interval_ms` & `min_change`).
+    #[serde(alias = "None", alias = "NONE", alias = "raw")]
+    None,
+    /// Archive when `|new - last_archived| >= deadband_value`.
+    #[serde(alias = "Absolute", alias = "ABSOLUTE", alias = "abs")]
+    Absolute,
+    /// Archive when `|new - last_archived| >= |last_archived| * (deadband_value / 100.0)`.
+    #[serde(alias = "Percent", alias = "PERCENT", alias = "pct")]
+    Percent,
+    /// Swinging Door Trending lossless corridor (`±deadband_value`).
+    #[default]
+    #[serde(alias = "Sdt", alias = "SDT", alias = "swinging_door")]
+    Sdt,
+}
+
+/// How the historian dirty-data sanitizer handles `Bad` / `Uncertain` quality codes.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyQualityPolicy {
+    /// Keep all quality codes unchanged.
+    #[serde(alias = "all")]
+    KeepAll,
+    /// Drop all `Bad` quality samples.
+    DropBad,
+    /// Drop any sample whose quality is not `Good` (drops both `Bad` and `Uncertain`).
+    DropNonGood,
+    /// Keep all `Good` samples; record only the edge transition into `Bad`/`Uncertain` once
+    /// and suppress repeated identical bad/uncertain frames until quality changes or recovers.
+    #[default]
+    #[serde(alias = "record_transition_only")]
+    TransitionOnly,
+}
+
+/// Action taken when a telemetry sample violates dirty-data validation rules.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirtyDataAction {
+    /// Drop the dirty sample and increment categorized drop telemetry counters.
+    #[default]
+    Drop,
+    /// Clamp out-of-range / rate-of-change values to the boundary (non-finite & sentinel still drop).
+    Clamp,
+    /// Retain the value for audit, downgrading quality to `Quality::BAD_CONFIG_ERROR`.
+    MarkBad,
+}
+
+/// Declarative pre-ingest dirty-data sanitization policy (global default, per-group, or per-tag).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DirtyDataPolicyConfig {
+    /// Drop `NaN` / `±Infinity` floating-point values (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_non_finite: Option<bool>,
+    /// Policy for handling `Bad` / `Uncertain` quality codes (default: `transition_only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_policy: Option<DirtyQualityPolicy>,
+    /// Optional physical engineering range `[min, max]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_range: Option<[f64; 2]>,
+    /// Optional PLC bad/disconnect sentinel values (e.g. `[32767.0, -32768.0, 99999.0]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentinel_values: Option<Vec<f64>>,
+    /// Comparison tolerance when matching `sentinel_values` (default: `1e-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sentinel_epsilon: Option<f64>,
+    /// Maximum allowed rate of change in engineering units per second (`|dv / dt_s|`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_roc_per_sec: Option<f64>,
+    /// Optional consecutive-sample spike confirmation count (`0` = immediate ROC check;
+    /// `>= 1` holds an isolated spike candidate until confirmed by `N` subsequent samples).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spike_confirm_samples: Option<u8>,
+    /// Maximum allowed future timestamp skew relative to wall clock in ms (`0` disables; default `5000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_future_skew_ms: Option<u64>,
+    /// Drop backward / duplicate timestamps relative to last accepted point (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reject_backward_timestamps: Option<bool>,
+    /// Action taken when `valid_range`, `sentinel_values`, or `max_roc_per_sec` is violated (default: `drop`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_violation: Option<DirtyDataAction>,
+}
+
+impl DirtyDataPolicyConfig {
+    pub fn is_empty(&self) -> bool {
+        self.reject_non_finite.is_none()
+            && self.quality_policy.is_none()
+            && self.valid_range.is_none()
+            && self.sentinel_values.is_none()
+            && self.sentinel_epsilon.is_none()
+            && self.max_roc_per_sec.is_none()
+            && self.spike_confirm_samples.is_none()
+            && self.max_future_skew_ms.is_none()
+            && self.reject_backward_timestamps.is_none()
+            && self.on_violation.is_none()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.reject_non_finite.is_some() {
+            self.reject_non_finite = other.reject_non_finite;
+        }
+        if other.quality_policy.is_some() {
+            self.quality_policy = other.quality_policy;
+        }
+        if other.valid_range.is_some() {
+            self.valid_range = other.valid_range;
+        }
+        if other.sentinel_values.is_some() {
+            self.sentinel_values = other.sentinel_values.clone();
+        }
+        if other.sentinel_epsilon.is_some() {
+            self.sentinel_epsilon = other.sentinel_epsilon;
+        }
+        if other.max_roc_per_sec.is_some() {
+            self.max_roc_per_sec = other.max_roc_per_sec;
+        }
+        if other.spike_confirm_samples.is_some() {
+            self.spike_confirm_samples = other.spike_confirm_samples;
+        }
+        if other.max_future_skew_ms.is_some() {
+            self.max_future_skew_ms = other.max_future_skew_ms;
+        }
+        if other.reject_backward_timestamps.is_some() {
+            self.reject_backward_timestamps = other.reject_backward_timestamps;
+        }
+        if other.on_violation.is_some() {
+            self.on_violation = other.on_violation;
+        }
+    }
+}
+
+/// Optional per-tag / per-UDT / per-Ontology override of historian group policy parameters.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HistoryPolicyOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<HistoryStorageMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadband_mode: Option<HistoryDeadbandMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadband_value: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_change: Option<f64>,
+    #[serde(default, skip_serializing_if = "DirtyDataPolicyConfig::is_empty")]
+    pub dirty_data: DirtyDataPolicyConfig,
+}
+
+impl HistoryPolicyOverride {
+    pub fn is_empty(&self) -> bool {
+        self.mode.is_none()
+            && self.sample_interval_ms.is_none()
+            && self.min_interval_ms.is_none()
+            && self.max_gap_ms.is_none()
+            && self.deadband_mode.is_none()
+            && self.deadband_value.is_none()
+            && self.min_change.is_none()
+            && self.dirty_data.is_empty()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.mode.is_some() {
+            self.mode = other.mode;
+        }
+        if other.sample_interval_ms.is_some() {
+            self.sample_interval_ms = other.sample_interval_ms;
+        }
+        if other.min_interval_ms.is_some() {
+            self.min_interval_ms = other.min_interval_ms;
+        }
+        if other.max_gap_ms.is_some() {
+            self.max_gap_ms = other.max_gap_ms;
+        }
+        if other.deadband_mode.is_some() {
+            self.deadband_mode = other.deadband_mode;
+        }
+        if other.deadband_value.is_some() {
+            self.deadband_value = other.deadband_value;
+        }
+        if other.min_change.is_some() {
+            self.min_change = other.min_change;
+        }
+        self.dirty_data.merge_from(&other.dirty_data);
+    }
+}
+
+/// Named historical storage group (supports `on_change`, `periodic`, and `hybrid` modes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HistoryGroupConfig {
+    pub name: String,
+    #[serde(default)]
+    pub mode: HistoryStorageMode,
+    /// Periodic / hybrid aligned sampling interval in ms (default: `1000` when `periodic`/`hybrid`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_interval_ms: Option<u64>,
+    /// Minimum interval between archived records in ms for `on_change`/`hybrid` (default: `0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<u64>,
+    /// Maximum silent gap in ms before Watchdog forces a keep-alive heartbeat point (`0` disables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_gap_ms: Option<u64>,
+    /// Historian-layer deadband / compression mode (decoupled from TagEngine RBE).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadband_mode: Option<HistoryDeadbandMode>,
+    /// Deadband threshold (absolute delta, percent `%`, or SDT corridor half-width).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadband_value: Option<f64>,
+    /// Minimum numeric change threshold (`|new - anchor| >= min_change`) required to archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_change: Option<f64>,
+    /// Dirty-data sanitization overrides for tags in this storage group.
+    #[serde(default, skip_serializing_if = "DirtyDataPolicyConfig::is_empty")]
+    pub dirty_data: DirtyDataPolicyConfig,
+}
+
+/// Declarative scheduled / retention retroactive TSDB cleanup policy inside `historian.cleanup`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HistoryCleanupPolicyConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// Retention TTL in days (purges points older than `now - retention_days` when set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u32>,
+    /// Background cleanup sweep interval in seconds (default: `3600`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_interval_secs: Option<u64>,
+    /// Purge points with `Bad` quality codes during cleanup sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_bad_quality: Option<bool>,
+    /// Purge non-finite (`NaN`/`Inf`) points during cleanup sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_non_finite: Option<bool>,
+    /// Purge points violating per-tag/group `valid_range` during cleanup sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_out_of_range: Option<bool>,
+    /// Purge points matching configured `sentinel_values` during cleanup sweeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purge_sentinels: Option<bool>,
+}
+
+impl HistoryCleanupPolicyConfig {
+    pub fn is_empty(&self) -> bool {
+        self.enabled.is_none()
+            && self.retention_days.is_none()
+            && self.schedule_interval_secs.is_none()
+            && self.purge_bad_quality.is_none()
+            && self.purge_non_finite.is_none()
+            && self.purge_out_of_range.is_none()
+            && self.purge_sentinels.is_none()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.enabled.is_some() {
+            self.enabled = other.enabled;
+        }
+        if other.retention_days.is_some() {
+            self.retention_days = other.retention_days;
+        }
+        if other.schedule_interval_secs.is_some() {
+            self.schedule_interval_secs = other.schedule_interval_secs;
+        }
+        if other.purge_bad_quality.is_some() {
+            self.purge_bad_quality = other.purge_bad_quality;
+        }
+        if other.purge_non_finite.is_some() {
+            self.purge_non_finite = other.purge_non_finite;
+        }
+        if other.purge_out_of_range.is_some() {
+            self.purge_out_of_range = other.purge_out_of_range;
+        }
+        if other.purge_sentinels.is_some() {
+            self.purge_sentinels = other.purge_sentinels;
+        }
+    }
+}
+
 /// Historian pipeline & pluggable time-series sink configuration block inside `runtime.yaml`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HistorianRuntimeConfig {
@@ -518,7 +830,21 @@ pub struct HistorianRuntimeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdt_deviation: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdt_min_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sdt_max_interval_ms: Option<u64>,
+    /// Optional default storage group name applied to history-enabled tags without an explicit `history_group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_group: Option<String>,
+    /// Named historical storage groups (`on_change`, `periodic`, `hybrid`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<HistoryGroupConfig>,
+    /// Global default dirty-data sanitization policy inherited by all groups and tags.
+    #[serde(default, skip_serializing_if = "DirtyDataPolicyConfig::is_empty")]
+    pub dirty_data: DirtyDataPolicyConfig,
+    /// Optional retroactive TSDB retention & dirty-data cleanup schedule.
+    #[serde(default, skip_serializing_if = "HistoryCleanupPolicyConfig::is_empty")]
+    pub cleanup: HistoryCleanupPolicyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flush_batch_size: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -543,7 +869,12 @@ impl HistorianRuntimeConfig {
             && self.wal_max_total_bytes.is_none()
             && self.enable_sdt.is_none()
             && self.sdt_deviation.is_none()
+            && self.sdt_min_interval_ms.is_none()
             && self.sdt_max_interval_ms.is_none()
+            && self.default_group.is_none()
+            && self.groups.is_empty()
+            && self.dirty_data.is_empty()
+            && self.cleanup.is_empty()
             && self.flush_batch_size.is_none()
             && self.flush_interval_ms.is_none()
             && self.routing.is_empty()
@@ -569,9 +900,24 @@ impl HistorianRuntimeConfig {
         if other.sdt_deviation.is_some() {
             self.sdt_deviation = other.sdt_deviation;
         }
+        if other.sdt_min_interval_ms.is_some() {
+            self.sdt_min_interval_ms = other.sdt_min_interval_ms;
+        }
         if other.sdt_max_interval_ms.is_some() {
             self.sdt_max_interval_ms = other.sdt_max_interval_ms;
         }
+        if other.default_group.is_some() {
+            self.default_group = other.default_group.clone();
+        }
+        for grp in &other.groups {
+            if let Some(existing) = self.groups.iter_mut().find(|g| g.name == grp.name) {
+                *existing = grp.clone();
+            } else {
+                self.groups.push(grp.clone());
+            }
+        }
+        self.dirty_data.merge_from(&other.dirty_data);
+        self.cleanup.merge_from(&other.cleanup);
         if other.flush_batch_size.is_some() {
             self.flush_batch_size = other.flush_batch_size;
         }
@@ -810,6 +1156,10 @@ pub struct UdtInstanceOverride {
     pub history_target: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_policy: Option<HistoryPolicyOverride>,
 }
 
 /// Partial per-tag override applied by a profile (`tags_override.<tag_path>`).
@@ -833,6 +1183,10 @@ pub struct TagOverride {
     pub history_target: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub history_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_policy: Option<HistoryPolicyOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_value: Option<TagValue>,
 }

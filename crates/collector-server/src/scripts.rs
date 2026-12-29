@@ -2472,6 +2472,13 @@ async fn run_worker_supervisor(
             .env("SUREMIMI_WORKER_TOKEN", &token)
             .env("PYTHONPATH", &pythonpath);
 
+        if std::env::var_os("SUREMIMI_CONFIG_DIR").is_none() {
+            let sdir = mgr.scripts_dir();
+            if !sdir.as_os_str().is_empty() {
+                cmd.env("SUREMIMI_CONFIG_DIR", sdir);
+            }
+        }
+
         #[cfg(unix)]
         {
             cmd.process_group(0);

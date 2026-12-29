@@ -1190,9 +1190,176 @@ fn data_type_label(dt: DataType) -> &'static str {
 }
 
 /// Spawn the resilient background northbound MQTT / Sparkplug B publisher task.
+/// Result returned by `POST /api/v1/mqtt/test` after performing a live TCP/TLS + MQTT CONNECT probe.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MqttTestResult {
+    pub ok: bool,
+    pub broker_url: String,
+    pub latency_ms: u64,
+    pub message: String,
+}
+
+/// Actively probe an MQTT 3.1.1 broker with a real TCP/TLS + CONNECT/CONNACK/DISCONNECT handshake.
+pub async fn test_mqtt_connection(config: &MqttBridgeConfig) -> MqttTestResult {
+    let start = std::time::Instant::now();
+    let parsed = match parse_mqtt_broker_url(&config.broker_url) {
+        Ok(p) => p,
+        Err(err) => {
+            return MqttTestResult {
+                ok: false,
+                broker_url: config.broker_url.clone(),
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: err,
+            };
+        }
+    };
+    let addr = if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let username = config.username.clone().or_else(|| parsed.username.clone());
+    let password = config.password.clone().or_else(|| parsed.password.clone());
+    let client_id = format!("suremimi-probe-{}", Utc::now().timestamp_millis() % 100_000);
+
+    let tcp_stream = match timeout(Duration::from_secs(5), TcpStream::connect(&addr)).await {
+        Ok(Ok(s)) => {
+            let _ = s.set_nodelay(true);
+            s
+        }
+        Ok(Err(err)) => {
+            return MqttTestResult {
+                ok: false,
+                broker_url: parsed.sanitized_url,
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: format!("TCP connect to {addr} failed: {err}"),
+            };
+        }
+        Err(_) => {
+            return MqttTestResult {
+                ok: false,
+                broker_url: parsed.sanitized_url,
+                latency_ms: start.elapsed().as_millis() as u64,
+                message: format!("TCP connect to {addr} timed out (5s)"),
+            };
+        }
+    };
+
+    async fn probe_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut S,
+        client_id: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+    ) -> Result<String, String> {
+        let connect_pkt = encode_mqtt_connect(&MqttConnectPacket {
+            client_id,
+            keep_alive_secs: 15,
+            username,
+            password,
+            will: None,
+        });
+        stream
+            .write_all(&connect_pkt)
+            .await
+            .map_err(|e| format!("failed to send MQTT CONNECT: {e}"))?;
+        let connack = timeout(Duration::from_secs(5), read_mqtt_packet(stream))
+            .await
+            .map_err(|_| "MQTT CONNACK timed out (5s)".to_string())??;
+        let _ = stream.write_all(&[0xE0, 0x00]).await;
+        match connack {
+            MqttIncoming::ConnAck { return_code: 0 } => {
+                Ok("MQTT 3.1.1 CONNACK accepted".to_string())
+            }
+            MqttIncoming::ConnAck { return_code } => Err(format!(
+                "MQTT broker rejected CONNECT (CONNACK code {return_code})"
+            )),
+            other => Err(format!("unexpected response packet to CONNECT: {other:?}")),
+        }
+    }
+
+    let res = if parsed.use_tls {
+        let connector = match build_mqtt_tls_connector(
+            config.ca_cert_path.as_deref(),
+            config.insecure_skip_verify,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                return MqttTestResult {
+                    ok: false,
+                    broker_url: parsed.sanitized_url,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: err,
+                };
+            }
+        };
+        let server_name = match ServerName::try_from(parsed.host.clone()) {
+            Ok(sn) => sn,
+            Err(err) => {
+                return MqttTestResult {
+                    ok: false,
+                    broker_url: parsed.sanitized_url,
+                    latency_ms: start.elapsed().as_millis() as u64,
+                    message: format!("invalid TLS server name `{}`: {err}", parsed.host),
+                };
+            }
+        };
+        match timeout(Duration::from_secs(5), connector.connect(server_name, tcp_stream)).await {
+            Ok(Ok(mut tls)) => {
+                probe_handshake(&mut tls, &client_id, username.as_deref(), password.as_deref()).await
+            }
+            Ok(Err(err)) => Err(format!("MQTT TLS handshake failed: {err}")),
+            Err(_) => Err("MQTT TLS handshake timed out (5s)".to_string()),
+        }
+    } else {
+        let mut s = tcp_stream;
+        probe_handshake(&mut s, &client_id, username.as_deref(), password.as_deref()).await
+    };
+
+    let latency_ms = start.elapsed().as_millis() as u64;
+    match res {
+        Ok(message) => MqttTestResult {
+            ok: true,
+            broker_url: parsed.sanitized_url,
+            latency_ms,
+            message,
+        },
+        Err(message) => MqttTestResult {
+            ok: false,
+            broker_url: parsed.sanitized_url,
+            latency_ms,
+            message,
+        },
+    }
+}
+
+/// Wait until `shutdown_rx` receives `true`. If the sender is dropped (e.g. `spawn_mqtt_bridge`
+/// without an external stop handle), this future pends forever instead of spinning.
+async fn wait_mqtt_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Spawn the resilient background northbound MQTT / Sparkplug B bridge task.
 pub fn spawn_mqtt_bridge(
     state: CollectorState,
     config: MqttBridgeConfig,
+) -> tokio::task::JoinHandle<()> {
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    spawn_mqtt_bridge_with_shutdown(state, config, rx)
+}
+
+/// Spawn the resilient background northbound MQTT / Sparkplug B bridge task with a graceful
+/// shutdown signal (used during dynamic runtime reconfiguration).
+pub fn spawn_mqtt_bridge_with_shutdown(
+    state: CollectorState,
+    config: MqttBridgeConfig,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let parsed = match parse_mqtt_broker_url(&config.broker_url) {
         Ok(p) => p,
@@ -1216,17 +1383,18 @@ pub fn spawn_mqtt_bridge(
         }
     };
 
+    let ident = state.identity_snapshot();
     let client_id = if config.client_id.trim().is_empty() {
         format!(
             "suremimi-{}",
-            sanitize_topic_segment(&state.identity.instance_id, "edge")
+            sanitize_topic_segment(&ident.instance_id, "edge")
         )
     } else {
         config.client_id.trim().to_string()
     };
 
-    let site_seg = sanitize_topic_segment(&state.identity.site, "default");
-    let node_seg = sanitize_topic_segment(&state.identity.instance_id, "mimi-edge-01");
+    let site_seg = sanitize_topic_segment(&ident.site, "default");
+    let node_seg = sanitize_topic_segment(&ident.instance_id, "mimi-edge-01");
 
     let topic_prefix = if config.topic_prefix.trim().is_empty() {
         format!("suremimi/{site_seg}")
@@ -1311,13 +1479,21 @@ pub fn spawn_mqtt_bridge(
         let mut bd_seq: u64 = 0;
 
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             let addr = if parsed.host.contains(':') {
                 format!("[{}]:{}", parsed.host, parsed.port)
             } else {
                 format!("{}:{}", parsed.host, parsed.port)
             };
 
-            let connect_res = timeout(Duration::from_secs(10), TcpStream::connect(&addr)).await;
+            let connect_res = tokio::select! {
+                _ = wait_mqtt_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+                res = timeout(Duration::from_secs(10), TcpStream::connect(&addr)) => res,
+            };
             let tcp_stream = match connect_res {
                 Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
@@ -1326,14 +1502,24 @@ pub fn spawn_mqtt_bridge(
                 Ok(Err(err)) => {
                     let msg = format!("TCP connect to {addr} failed: {err}");
                     update_mqtt_error(&state, msg);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    tokio::select! {
+                        _ = wait_mqtt_shutdown(&mut shutdown_rx) => {
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(max_backoff);
                     continue;
                 }
                 Err(_) => {
                     let msg = format!("TCP connect to {addr} timed out");
                     update_mqtt_error(&state, msg);
-                    tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    tokio::select! {
+                        _ = wait_mqtt_shutdown(&mut shutdown_rx) => {
+                            break;
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                    }
                     backoff_ms = (backoff_ms.saturating_mul(2)).min(max_backoff);
                     continue;
                 }
@@ -1347,7 +1533,12 @@ pub fn spawn_mqtt_bridge(
                             &state,
                             format!("invalid TLS server name `{}`: {err}", parsed.host),
                         );
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        tokio::select! {
+                            _ = wait_mqtt_shutdown(&mut shutdown_rx) => {
+                                break;
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
                         backoff_ms = (backoff_ms.saturating_mul(2)).min(max_backoff);
                         continue;
                     }
@@ -1374,6 +1565,7 @@ pub fn spawn_mqtt_bridge(
                             keep_alive_secs,
                             allow_write_back,
                             &mut bd_seq,
+                            &mut shutdown_rx,
                         )
                         .await
                     }
@@ -1397,9 +1589,17 @@ pub fn spawn_mqtt_bridge(
                     keep_alive_secs,
                     allow_write_back,
                     &mut bd_seq,
+                    &mut shutdown_rx,
                 )
                 .await
             };
+
+            if *shutdown_rx.borrow() {
+                if let Some(st) = state.mqtt_bridge_status.write().as_mut() {
+                    st.connected = false;
+                }
+                break;
+            }
 
             match session_res {
                 Ok(()) => {
@@ -1414,7 +1614,12 @@ pub fn spawn_mqtt_bridge(
             if let Some(st) = state.mqtt_bridge_status.write().as_mut() {
                 st.connected = false;
             }
-            tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            tokio::select! {
+                _ = wait_mqtt_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+            }
             backoff_ms = (backoff_ms.saturating_mul(2)).min(max_backoff);
         }
     })
@@ -1444,7 +1649,9 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
     keep_alive_secs: u16,
     allow_write_back: bool,
     bd_seq: &mut u64,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    let ident = state.identity_snapshot();
     let now_ms = Utc::now().timestamp_millis().max(0) as u64;
     let current_bd_seq = *bd_seq;
     *bd_seq = bd_seq.wrapping_add(1) & 0xFF;
@@ -1454,8 +1661,8 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
             format!("{topic_prefix}/_status/{edge_node_id}"),
             serde_json::json!({
                 "online": false,
-                "instance_id": state.identity.instance_id,
-                "site": state.identity.site,
+                "instance_id": ident.instance_id,
+                "site": ident.site,
                 "timestamp_ms": now_ms,
             })
             .to_string()
@@ -1532,10 +1739,10 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
             let status_topic = format!("{topic_prefix}/_status/{edge_node_id}");
             let status_body = serde_json::json!({
                 "online": true,
-                "instance_id": state.identity.instance_id,
-                "display_name": state.identity.display_name,
-                "site": state.identity.site,
-                "workshop": state.identity.workshop,
+                "instance_id": ident.instance_id,
+                "display_name": ident.display_name,
+                "site": ident.site,
+                "workshop": ident.workshop,
                 "version": env!("CARGO_PKG_VERSION"),
                 "timestamp_ms": now_ms,
             })
@@ -1562,7 +1769,7 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
                         "quality": vtq.quality.code(),
                         "quality_good": vtq.quality.is_good(),
                         "timestamp_ms": if vtq.timestamp_ns > 0 { (vtq.timestamp_ns / 1_000_000) as u64 } else { now_ms },
-                        "instance_id": state.identity.instance_id,
+                        "instance_id": ident.instance_id,
                     })
                     .to_string();
                     let pkt_id = (qos > 0).then(&mut alloc_pkt_id);
@@ -1642,6 +1849,10 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
 
     loop {
         tokio::select! {
+            _ = wait_mqtt_shutdown(shutdown_rx) => {
+                let _ = writer.write_all(&[0xE0, 0x00]).await;
+                return Ok(());
+            }
             maybe_frame = hub_rx.recv() => {
                 let Some(frame) = maybe_frame else {
                     return Ok(());
@@ -1663,7 +1874,7 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
                                 "quality": item.quality.code(),
                                 "quality_good": item.quality.is_good(),
                                 "timestamp_ms": item.timestamp_ms,
-                                "instance_id": state.identity.instance_id,
+                                "instance_id": ident.instance_id,
                             })
                             .to_string();
                             let pkt_id = (qos > 0).then(&mut alloc_pkt_id);
@@ -1784,7 +1995,7 @@ async fn run_mqtt_session<S: AsyncRead + AsyncWrite + Unpin>(
 /// Apply incoming Sparkplug B `NCMD` / `DCMD` tag write metrics (opt-in `allow_write_back = true`).
 /// Honors `state.read_only` strictly so physical PLC writes are never permitted in read-only mode.
 pub async fn apply_spb_write_commands(state: &CollectorState, payload: &[u8]) -> u64 {
-    if state.read_only {
+    if state.is_read_only() {
         warn!("ignored Sparkplug B NCMD/DCMD write-back because SureMimi is running in --read-only mode");
         return 0;
     }

@@ -2,12 +2,25 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
-## [0.2.1] - 2026-12-21
+## [0.2.1] - 2026-12-29
+
+### Added
+- **Historian Storage Groups (`on_change` / `periodic` / `hybrid`) & 3-Layer YAML Policy Inheritance**:
+  - Declarative `historian.groups[]` and `historian.default_group` in `runtime.yaml`, inherited across `global -> groups[] -> ontology/instance/tag`, with decoupled historian deadband (`none | absolute | percent | sdt`), `min_change`, `min_interval_ms`, and a true background silent-tag `max_gap_ms` heartbeat watchdog.
+  - Added live zero-restart `GET/PUT /api/v1/historian/groups` hot-reconfiguration API and paginated `GET /api/v1/tags` (`offset`, `total`, `has_more`).
+- **Pre-Ingest Dirty-Data Sanitizer & Retroactive TSDB Cleanup**:
+  - Added pre-ingest `dirty_data` pipeline (`NaN/±Inf` rejection, `quality_policy`, `valid_range`, sentinel values, ROC + spike confirmation, clock skew / backward timestamp guards, and `drop | clamp | mark_bad` actions) with Prometheus sanitizer metrics.
+  - Added retroactive TSDB cleanup (`POST /api/v1/historian/cleanup` with `dry_run` + scheduled `historian.cleanup`) across Memory, TDengine, ClickHouse, and InfluxDB sinks.
+- **Pure-Rust `s7classic` & `openprotocol` Southbound Drivers + Visual Hot-Reconfiguration API**:
+  - Added native Siemens S7-300/400/ET200S (`s7classic`) and Atlas Copco Open Protocol (`openprotocol`) drivers alongside zero-restart runtime config, scan-class, and TCP protocol APIs.
+
+### Changed
+- **Unified Equipment Ontology Convergence (Single Source of Truth)**:
+  - Retired parallel `udts.yaml` generation: `suremimi init`, `export_to_dir`, and `examples/starter-line/` now emit exclusively canonical `ontology/*.ontology.yaml` (`sureaugen.ontology/v1`) and `instances.yaml` using `ontology_type:`. Legacy `udts.yaml` remains read-only backward-compatible and is automatically elevated into `ontology_types` on load.
+  - Canonicalized TDengine wide super-table (`ontology_type`) and history routing (`match_ontology`) YAML keys (retaining `udt_name` / `match_udt` read aliases).
 
 ### Fixed
 - **Hosted Python Worker `@on_tcp_frame` Discovery (`python/sdk/suremimi/worker.py`)**: Included `__suremimi_tcp_bindings__` in `compile_script_artifacts` decorator discovery so standalone `@on_tcp_frame` handlers without `status_tag` or `@memory_tag` are reliably registered in hosted sidecar scripts (parity with `MimiScriptRuntime.register_module`).
-
-### Changed
 - **Git Hygiene (`.gitignore`)**: Added `samples/` to `.gitignore` so local project-specific or vendor-specific sample packs remain outside the open-source repository.
 - **Python SDK Packaging**: Aligned `python/sdk/pyproject.toml` version to `0.2.1`.
 

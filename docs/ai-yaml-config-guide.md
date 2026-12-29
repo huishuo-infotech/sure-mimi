@@ -11,12 +11,12 @@
 
 When a user gives you a PLC tag table (Excel/CSV/TIA Portal export/Modbus PDF/OPC UA node list), follow this 4-step loop:
 
-1. **Generate the YAML directory** (`project.yaml`, `devices.yaml`, `udts.yaml`, `instances.yaml`, `tags.yaml` — or split subdirectories `devices/*.yaml`, `udts/*.yaml`, `instances/*.yaml`, `tags/*.yaml`).
+1. **Generate the YAML directory** (`project.yaml`, `runtime.yaml`, `devices.yaml`, `ontology/*.ontology.yaml`, `instances.yaml`, `tags.yaml` — or split subdirectories `devices/*.yaml`, `instances/*.yaml`, `tags/*.yaml`).
 2. **Validate statically before running**:
    ```bash
-   suremimi config validate ./my-plant
+   suremimi config validate ./my-plant --print-effective
    ```
-   This parses all YAML files, expands every UDT instance, checks for duplicate tag paths, compiles every Rhai expression, and test-loads into `TagEngine`.
+   This parses all YAML files, compiles every unified Equipment Ontology (`ontology/*.ontology.yaml`), expands every instance, checks for duplicate tag paths, compiles every Rhai expression, resolves per-tag Historian storage policies & routing, and test-loads into `TagEngine`.
 3. **Test derived rules & Python scripts safely with zero PLC side effects**:
    - Dry-run derived rules: `POST /api/v1/derived-tags/preview`
    - Dry-run Python scripts: `POST /api/v1/scripts/dry-run`
@@ -37,12 +37,15 @@ When a user gives you a PLC tag table (Excel/CSV/TIA Portal export/Modbus PDF/OP
 │   ├── prod.yaml         #   LAN auth + TDengine multi-supertable + Sparkplug B + physical PLCs
 │   └── line-b.yaml       #   line-specific device endpoint & node identity overlay
 ├── devices.yaml          # OPTIONAL: YAML sequence of DeviceConfig (and/or devices/*.yaml)
-├── udts.yaml             # OPTIONAL: YAML sequence of UdtDefinition (and/or udts/*.yaml)
-├── instances.yaml        # OPTIONAL: YAML sequence of UdtInstanceConfig (and/or instances/*.yaml)
+├── ontology/             # OPTIONAL: Canonical Unified Equipment Ontology (`*.ontology.yaml`, `sureaugen.ontology/v1`)
+│   ├── WeldRobot.ontology.yaml
+│   └── OvenZone.ontology.yaml
+├── instances.yaml        # OPTIONAL: YAML sequence of equipment instances referencing `ontology_type` (and/or instances/*.yaml)
 └── tags.yaml             # OPTIONAL: YAML sequence of TagDefinition (and/or tags/*.yaml)
 ```
 
-> **Tip for large plants**: You may split any list across multiple `.yaml` / `.yml` files inside `devices/`, `udts/`, `instances/`, and `tags/`. SureMimi sorts filenames lexicographically and merges both `<stem>.yaml` and `<stem>/*.yaml`.
+> **Unified Equipment Ontology (Single Source of Truth)**: `ontology/*.ontology.yaml` is the **sole canonical equipment template format** shared across SureMimi (OT acquisition & historian policies) and SureAugen (2D/3D visual twins — SureMimi automatically ignores UI-only keys such as `symbol`/`model3d`/`drawer`). Legacy `udts.yaml` is read-only backward-compatible fallback and is NEVER emitted by `suremimi init` or `suremimi config export`.
+> **Tip for large plants**: You may split any list across multiple `.yaml` / `.yml` files inside `devices/`, `instances/`, and `tags/`. SureMimi sorts filenames lexicographically and merges both `<stem>.yaml` and `<stem>/*.yaml`.
 > **Environment variable interpolation**: Every YAML file supports `${VAR}`, `${VAR:-default}`, `${VAR:?error message}`, and `$$` (literal `$`). Keep secrets (`api_token`, `password`, `gan_token`) in env vars while committing all topology, URLs, super-tables, and profiles cleanly to Git!
 
 ---
@@ -157,52 +160,65 @@ Top-level value MUST be a YAML list (`- name: ...`).
 
 ---
 
-### 2.4 `udts.yaml` & `instances.yaml` (Reusable Equipment Templates)
+### 2.4 `ontology/*.ontology.yaml` & `instances.yaml` (Unified Equipment Ontology Templates)
 
-Use UDTs whenever a line has >= 2 identical machines (robots, drives, oven zones, power meters).
+Define each reusable equipment class once in **`ontology/<TypeId>.ontology.yaml`** (`sureaugen.ontology/v1`, `kind: ObjectType`). SureMimi compiles every `property` and `action` directly into UNS tags and propagates `history_group`, `history_policy`, and `history_target` (`property > instance > ontology`).
 
-- Placeholder syntax inside `source_address_template` and `expression`: **`{{param_name}}`**
-- Expanded tag path is always **`<base_path>/<member.name>`** (forward-slash UNS hierarchy, e.g. `Plant/Weld/Line01/Rob01/Current`).
+- Placeholder syntax inside `sourceAddressTemplate` and `expression`: **`{{param_name}}`**
+- Expanded tag path is always **`<base_path>/<property.path_or_key>`** (forward-slash UNS hierarchy, e.g. `Plant/Weld/Line01/Rob01/Current`).
 - **All `parameters` values in `instances.yaml` MUST be YAML strings** (e.g. `db: "101"`, NOT `db: 101`).
 
 ```yaml
-# udts.yaml
-- name: "OvenZone"
-  description: "Paint curing oven heating zone"
-  parameters: ["zone_idx", "reg_base"]
-  members:
-    - name: "ActTemp"
-      data_type: "f64"                  # bool | i32 | i64 | f32 | f64 | str
-      unit: "°C"
-      deadband_mode: "absolute"         # none | absolute | percent
-      deadband_value: 0.1
-      scan_class: "fast_100ms"
-      source_address_template: "hr:{{reg_base}}:f32"
-      expression: "x * 0.1"             # optional inline Rhai scaling (scope: `x` and `value`)
-      writable: false
-      history_enabled: true
-    - name: "Setpoint"
-      data_type: "f64"
-      unit: "°C"
-      deadband_mode: "none"
-      deadband_value: 0.0
-      scan_class: "default_1000ms"
-      source_address_template: "hr:{{reg_base}}:f32"
-      writable: true
-      history_enabled: true
+# ontology/OvenZone.ontology.yaml
+apiVersion: sureaugen.ontology/v1
+kind: ObjectType
+id: OvenZone
+name: Paint Curing Oven Zone
+description: Paint curing oven heating zone
+parameters: ["zone_idx", "reg_base"]
+history_group: "process_onchange"
+properties:
+  - key: ActTemp
+    dataType: f64                       # bool | i32 | i64 | f32 | f64 | str
+    unit: "°C"
+    deadbandMode: absolute              # none | absolute | percent (real-time RBE)
+    deadbandValue: 0.1
+    scanClass: fast_100ms
+    sourceAddressTemplate: "hr:{{reg_base}}:f32"
+    expression: "x * 0.1"               # optional inline Rhai scaling (scope: `x` and `value`)
+    writable: false
+    historyEnabled: true
+    historyPolicy:                      # optional per-property historian override
+      deadband_mode: sdt                # none | absolute | percent | sdt
+      deadband_value: 0.2
+      min_change: 0.05
+      max_gap_ms: 60000
+      dirty_data:
+        valid_range: [-20.0, 350.0]
+        max_roc_per_sec: 15.0
+        spike_confirm_samples: 1
+  - key: Setpoint
+    dataType: f64
+    unit: "°C"
+    deadbandMode: none
+    deadbandValue: 0.0
+    scanClass: default_1000ms
+    sourceAddressTemplate: "hr:{{reg_base}}:f32"
+    writable: true
+    historyEnabled: true
 ```
 
 ```yaml
 # instances.yaml
 - base_path: "Plant/Paint/Oven/Zone1"
-  udt_name: "OvenZone"
+  ontology_type: "OvenZone"
   device: "PLC_OVEN_01"
   parameters:
     zone_idx: "1"
     reg_base: "100"
 
 - base_path: "Plant/Paint/Oven/Zone2"
-  udt_name: "OvenZone"
+  ontology_type: "OvenZone"
   device: "PLC_OVEN_01"
   parameters:
     zone_idx: "2"
@@ -225,9 +241,11 @@ Use UDTs whenever a line has >= 2 identical machines (robots, drives, oven zones
 | `source_address` | `string` | No | `null` | Protocol address when `device` is set; OR **source UNS tag path** when `device` is omitted and `expression` is set! |
 | `expression` | `string` | No | `null` | Embedded **Rhai** expression (`x` / `value` in scope; max 4096 ops) |
 | `writable` | `bool` | No | `false` | Set `true` to allow `POST /api/v1/tags/write` physical write-through |
-| `history_enabled` | `bool` | No | `false` | Set `true` to archive COV values through SDT + Disk WAL + Historian Sink |
-| `history_target` | `string` | No | `null` | Explicit TDengine super-table name or QuestDB/InfluxDB measurement name (also supported on `UdtDefinition`, `UdtMember`, and `UdtInstanceConfig` with precedence `member > instance > udt`) |
-| `history_tags` | `map<string, string>` | No | `{}` | Custom metadata tags attached to TDengine `TAGS` columns or ILP tags (supports `{{param}}` substitution on UDTs/instances) |
+| `history_enabled` | `bool` | No | `false` | Set `true` to archive telemetry into Edge Historian (Sanitizer + Storage Group + Disk WAL + Sink) |
+| `history_group` | `string` | No | `null` | Named storage group from `runtime.yaml` `historian.groups[]` (e.g. `process_onchange`, `energy_1s_group`) |
+| `history_policy` | `object` | No | `null` | Per-tag override for `mode`, `sample_interval_ms`, `min_interval_ms`, `max_gap_ms`, `deadband_mode`, `deadband_value`, `min_change`, `dirty_data` |
+| `history_target` | `string` | No | `null` | Explicit TDengine super-table name or QuestDB/InfluxDB measurement name (precedence `property > instance > ontology`) |
+| `history_tags` | `map<string, string>` | No | `{}` | Custom metadata tags attached to TDengine `TAGS` columns or ILP tags (supports `{{param}}` substitution on ontologies/instances) |
 | `initial_value` | `any` | No | `null` | Optional initial seed value (untagged scalar: `180.0`, `true`, `"IDLE"`, `0`) |
 
 #### Three Tag Patterns in `tags.yaml`
@@ -377,7 +395,43 @@ historian:
   wal_max_total_bytes: 1073741824     # 1 GiB FIFO ring disk quota (0 = unlimited)
   enable_sdt: true
   sdt_deviation: 0.15
-  sdt_max_interval_ms: 10000
+  sdt_min_interval_ms: 100            # min interval throttle (ms) for on_change mode
+  sdt_max_interval_ms: 60000          # silent-tag max_gap keep-alive watchdog interval (ms)
+  default_group: "process_onchange"   # optional default group for tags without explicit `history_group`
+  # Named Historian Storage Groups (`on_change` | `periodic` | `hybrid`) + Pre-ingest Dirty-Data Sanitizer
+  groups:
+    - name: "process_onchange"
+      mode: "on_change"               # on_change | periodic | hybrid
+      min_interval_ms: 200            # on_change write-rate throttle
+      max_gap_ms: 60000               # silent-tag keep-alive heartbeat watchdog
+      deadband_mode: "sdt"            # none | absolute | percent | sdt (independent from real-time TagEngine RBE!)
+      deadband_value: 0.15
+      min_change: 0.05                # minimum absolute numeric change floor
+      dirty_data:
+        reject_non_finite: true       # drop NaN / ±Infinity
+        quality_policy: "transition_only" # keep_all | drop_bad | drop_non_good | transition_only
+        valid_range: [-50.0, 500.0]   # physical min/max guard
+        sentinel_values: [32767.0, -32768.0, 99999.0] # PLC disconnect / error codes
+        max_roc_per_sec: 100.0        # rate-of-change spike detector (optional)
+        spike_confirm_samples: 1      # consecutive samples required to confirm a step change (0 = immediate drop)
+        max_future_skew_ms: 5000      # reject future timestamps > now + 5s
+        reject_backward_timestamps: true
+        on_violation: "drop"          # drop | clamp | mark_bad
+    - name: "energy_1s_group"
+      mode: "periodic"                # fixed aligned interval group sampling (skips COV bursts)
+      sample_interval_ms: 1000
+      deadband_mode: "none"
+      dirty_data:
+        quality_policy: "drop_bad"
+        valid_range: [0.0, 50000.0]
+        on_violation: "drop"
+  # Optional scheduled retroactive TSDB dirty-data & retention cleanup (also on-demand via POST /api/v1/historian/cleanup)
+  cleanup:
+    enabled: false
+    schedule_interval_secs: 3600
+    retention_days: 180
+    purge_bad_quality: false
+    purge_non_finite: true
   # Cross-sink routing rules (TDengine super-table / QuestDB & InfluxDB measurement)
   routing:
     - match_path: "Plant/Energy/**"   # supports `*` (segment) and `**` (recursive)
@@ -411,19 +465,19 @@ historian:
         mode: "narrow"
         schema: "numeric"
         extra_tags: ["workshop", "device", "unit", "domain"]
-      - name: "st_oven_zone"          # Wide multi-column UDT super-table!
+      - name: "st_oven_zone"          # Wide multi-column Ontology super-table!
         database: "suremimi_process"
         mode: "wide"
-        udt_name: "OvenZone"          # auto-derives typed columns from UDT members & auto-routes OvenZone!
+        ontology_type: "OvenZone"     # auto-derives typed columns from ontology/*.ontology.yaml & auto-routes OvenZone!
         align_window_ms: 1000         # coalesces member COV updates inside same 1s bucket
         carry_forward: true           # carries forward last-known member values on partial COV updates
         extra_tags: ["workshop", "device", "zone"]
 ```
 
 **5-Tier Routing Specificity (most specific wins)**:
-1. Explicit `TagDefinition.history_target` (or inherited `UdtMember > UdtInstanceConfig > UdtDefinition`)
-2. First matching specific rule (`match_udt` or `match_path`)
-3. Auto-bound `wide` super-table with matching `udt_name` (keeps all members of a UDT together, even `bool`/`str` fields!)
+1. Explicit `TagDefinition.history_target` (or inherited `property > instance > ontology`)
+2. First matching specific rule (`match_ontology` or `match_path`)
+3. Auto-bound `wide` super-table with matching `ontology_type` (keeps all members of an ontology together, even `bool`/`str` fields!)
 4. First matching generic data-type-only rule (`match_data_type` only)
 5. Fallback `default_super_table` / `measurement`
 
@@ -474,7 +528,7 @@ suremimi serve \
 | :--- | :--- | :--- |
 | **Security & TLS** | `--api-token` (`SUREMIMI_API_TOKEN`), `--read-only` (`SUREMIMI_READ_ONLY`), `--allow-anonymous-lan`, `--tls-cert` / `--tls-key` (`SUREMIMI_TLS_CERT` / `SUREMIMI_TLS_KEY`) | `Authorization: Bearer`, `X-API-Key`, or `?token=` (`/health` open); native HTTPS/WSS |
 | **Config Hot-Reload** | `--config-dir <DIR>` + `--profile ...` | `POST /api/v1/config/reload` or Unix `SIGHUP` (atomic validate-first) |
-| **Historian & Query** | `--historian-sink memory\|tdengine\|questdb\|influxdb\|clickhouse`, `--wal-max-total-bytes` (`SUREMIMI_WAL_MAX_TOTAL_BYTES`) | `GET /api/v1/historian/stats`, `GET /api/v1/historian/query?tagPath=...&downsample=lttb\|bucket_avg\|bucket_min_max&bucketMs=...` |
+| **Historian & Query** | `--historian-sink memory\|tdengine\|questdb\|influxdb\|clickhouse`, `--wal-max-total-bytes` (`SUREMIMI_WAL_MAX_TOTAL_BYTES`) | `GET /api/v1/historian/stats` (incl. `sanitizer` counters), `GET/PUT /api/v1/historian/groups`, `POST /api/v1/historian/cleanup`, `GET /api/v1/historian/query?tagPath=...&downsample=lttb\|bucket_avg\|bucket_min_max&bucketMs=...` |
 | **TDengine** | `--tdengine-url`, `--tdengine-db`, `--tdengine-user`, `--tdengine-pass`, `--tdengine-supertable` | Auto-creates DB & super-table via `/rest/sql`; supports direct TSDB read queries |
 | **QuestDB** | `--questdb-url` (`http://host:9000/write` or `tcp://host:9009`), `--questdb-token`, `--questdb-measurement` | Nanosecond ILP HTTP/TCP write + `/exec` SQL read |
 | **InfluxDB v2/v3** | `--influxdb-url`, `--influxdb-org`, `--influxdb-bucket`, `--influxdb-token`, `--influxdb-measurement` | `POST /api/v2/write` or `/api/v3/write_lp` + Flux / SQL read |
@@ -489,7 +543,7 @@ suremimi serve \
 
 ## 6. Strict AI Anti-Hallucination Checklist (MUST CHECK BEFORE OUTPUTTING YAML)
 
-1. **NEVER wrap `devices.yaml`, `udts.yaml`, `instances.yaml`, or `tags.yaml` in a top-level map key** (WRONG: `devices:\n  - name: ...`; RIGHT: `- name: ...`). Only `project.yaml` is a root object!
+1. **NEVER wrap `devices.yaml`, `instances.yaml`, or `tags.yaml` in a top-level map key** (WRONG: `devices:\n  - name: ...`; RIGHT: `- name: ...`). Only `project.yaml`, `runtime.yaml`, and `ontology/*.ontology.yaml` are root objects! Never author new `udts.yaml` files — always use `ontology/*.ontology.yaml`.
 2. **ALWAYS quote ALL values inside `devices[].params` and `instances[].parameters` as strings** (`"1"`, `"true"`, `"101"`). Unquoted integers or booleans fail `BTreeMap<String, String>` deserialization!
 3. **Use lowercase `deadband_mode`**: `none`, `absolute`, `percent`.
 4. **Use valid `data_type` values**: `bool`, `i32`, `i64`, `f32`, `f64`, `str`.

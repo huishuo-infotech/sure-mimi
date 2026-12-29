@@ -5,9 +5,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serve::{build_history_router_for_project, resolve_profiles_list, run_serve, ServeConfig};
 use std::path::PathBuf;
-use suremimi_core_types::SuperTableMode;
+use suremimi_core_types::{HistoryDeadbandMode, HistoryStorageMode, SuperTableMode};
 use suremimi_driver_sim::{run_benchmark, BenchConfig};
-use suremimi_historian::resolve_super_table_specs;
+use suremimi_historian::{resolve_super_table_specs, resolve_tag_history_policy, SdtConfig};
 use suremimi_storage_config::{
     export_to_dir, load_from_dir_with_profiles, write_starter_project, SqliteConfigStore,
 };
@@ -464,12 +464,13 @@ fn main() -> Result<()> {
             let cfg = write_starter_project(&dir)?;
             let expanded = expand_project_tags(&cfg)?;
             println!(
-                "Initialized SureMimi project `{}` at {} ({} devices, {} UDTs, {} expanded tags; runtime.yaml + profiles/{{dev,prod}}.yaml ready).",
+                "Initialized SureMimi project `{}` at {} ({} devices, {} ontology types in ontology/*.ontology.yaml, {} expanded tags, {} historian groups; runtime.yaml + profiles/{{dev,prod}}.yaml ready).",
                 cfg.name,
                 dir.display(),
                 cfg.devices.len(),
-                cfg.udts.len(),
-                expanded.len()
+                cfg.ontology_types.len(),
+                expanded.len(),
+                cfg.runtime.historian.groups.len()
             );
         }
         Commands::Config { action } => match action {
@@ -491,15 +492,16 @@ fn main() -> Result<()> {
                     cfg.active_profiles.join(",")
                 };
                 println!(
-                    "VALID: project `{}` v{} [profiles: {}] — {} scan classes, {} devices, {} UDTs, {} UDT instances, {} compiled tags, {} TDengine super-tables.",
+                    "VALID: project `{}` v{} [profiles: {}] — {} scan classes, {} devices, {} ontology types, {} instances, {} compiled tags, {} historian groups, {} TDengine super-tables.",
                     cfg.name,
                     cfg.version,
                     profile_str,
                     cfg.scan_classes.len(),
                     cfg.devices.len(),
-                    cfg.udts.len(),
+                    cfg.ontology_types.len(),
                     cfg.udt_instances.len(),
                     ids.len(),
+                    cfg.runtime.historian.groups.len(),
                     resolved_stables.len()
                 );
 
@@ -573,10 +575,64 @@ fn main() -> Result<()> {
                         .unwrap_or("suremimi");
 
                     println!(
-                        "\n--- Effective Historian Routing (sink: {sink_kind}, default: {default_target}) ---"
+                        "\n--- Effective Historian Routing & Storage Policies (sink: {sink_kind}, default: {default_target}) ---"
                     );
+                    let enable_sdt = cfg.runtime.historian.enable_sdt.unwrap_or(true);
+                    let default_sdt = SdtConfig {
+                        comp_dev: cfg.runtime.historian.sdt_deviation.unwrap_or(0.15),
+                        comp_max_interval_ns: cfg
+                            .runtime
+                            .historian
+                            .sdt_max_interval_ms
+                            .unwrap_or(10_000)
+                            .saturating_mul(1_000_000)
+                            .min(i64::MAX as u64) as i64,
+                        comp_min_interval_ns: cfg
+                            .runtime
+                            .historian
+                            .sdt_min_interval_ms
+                            .unwrap_or(0)
+                            .saturating_mul(1_000_000)
+                            .min(i64::MAX as u64) as i64,
+                    };
                     for tag in expanded.iter().filter(|t| t.history_enabled) {
                         let r = router.resolve_tag_def(tag);
+                        let pol = resolve_tag_history_policy(
+                            &cfg.runtime.historian,
+                            enable_sdt,
+                            default_sdt,
+                            tag.history_group.as_deref(),
+                            tag.history_policy.as_ref(),
+                        );
+                        let mode_s = match pol.mode {
+                            HistoryStorageMode::OnChange => "on_change".to_string(),
+                            HistoryStorageMode::Periodic => {
+                                format!("periodic({}ms)", pol.sample_interval_ms)
+                            }
+                            HistoryStorageMode::Hybrid => {
+                                format!("hybrid({}ms)", pol.sample_interval_ms)
+                            }
+                        };
+                        let db_s = match pol.deadband_mode {
+                            HistoryDeadbandMode::None => "none".to_string(),
+                            HistoryDeadbandMode::Absolute => {
+                                format!("abs({})", pol.deadband_value)
+                            }
+                            HistoryDeadbandMode::Percent => {
+                                format!("pct({}%)", pol.deadband_value)
+                            }
+                            HistoryDeadbandMode::Sdt => format!("sdt({})", pol.deadband_value),
+                        };
+                        let grp_s = pol
+                            .group_name
+                            .as_deref()
+                            .map(|g| format!("group={g}, "))
+                            .unwrap_or_default();
+                        let pol_summary = format!(
+                            "{grp_s}mode={mode_s}, deadband={db_s}, min_chg={}, max_gap={}ms",
+                            pol.min_change,
+                            pol.max_gap_ns / 1_000_000
+                        );
                         if let Some(spec) = td_specs.iter().find(|s| s.name == r.target) {
                             let db = spec.database.as_deref().unwrap_or(default_db);
                             let mode_label = match spec.mode {
@@ -585,9 +641,12 @@ fn main() -> Result<()> {
                                     format!("wide/{} cols", spec.columns.len())
                                 }
                             };
-                            println!("  {} -> {}.{} [{}]", tag.path, db, r.target, mode_label);
+                            println!(
+                                "  {} -> {}.{} [{}] | {}",
+                                tag.path, db, r.target, mode_label, pol_summary
+                            );
                         } else {
-                            println!("  {} -> {}", tag.path, r.target);
+                            println!("  {} -> {} | {}", tag.path, r.target, pol_summary);
                         }
                     }
                 }

@@ -292,15 +292,16 @@ pub fn resolve_or_create_node_fingerprint(state: &CollectorState) -> String {
         .and_then(|store| store.path().parent())
         .filter(|p| !p.as_os_str().is_empty());
 
+    let ident = state.identity_snapshot();
     let node_key = key_dir.and_then(load_or_create_node_key);
     let material = match node_key {
         Some(key) => format!(
             "{key}|{}|{}|{}",
-            state.identity.instance_id, state.identity.site, state.identity.workshop
+            ident.instance_id, ident.site, ident.workshop
         ),
         None => format!(
             "{}|{}|{}",
-            state.identity.instance_id, state.identity.site, state.identity.workshop
+            ident.instance_id, ident.site, ident.workshop
         ),
     };
     sha256_hex(&material)
@@ -823,9 +824,10 @@ async fn run_gan_session(
         }
     };
 
+    let ident = state.identity_snapshot();
     info!(
         augen_url = %ws_url,
-        instance_id = %state.identity.instance_id,
+        instance_id = %ident.instance_id,
         fingerprint = %fingerprint,
         last_seq = *last_seq,
         "GAN outbound tunnel TCP/WS connected; sending gan_hello"
@@ -857,10 +859,10 @@ async fn run_gan_session(
     let hello = GanHelloMsg {
         msg_type: "gan_hello".to_string(),
         protocol_version: 1,
-        instance_id: state.identity.instance_id.clone(),
-        display_name: state.identity.display_name.clone(),
-        site: state.identity.site.clone(),
-        workshop: state.identity.workshop.clone(),
+        instance_id: ident.instance_id.clone(),
+        display_name: ident.display_name.clone(),
+        site: ident.site.clone(),
+        workshop: ident.workshop.clone(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         fingerprint: fingerprint.to_string(),
         token: token_clean,
@@ -940,7 +942,7 @@ async fn run_gan_session(
                         let (changed, removed) = catalog_tracker.diff_and_update(current);
                         secs_since_catalog = 0;
                         let chunks = build_chunked_catalog_msgs(
-                            &state.identity.instance_id,
+                            &ident.instance_id,
                             config.tag_prefix.as_deref(),
                             state.subscription_hub.current_seq(),
                             changed,
@@ -969,7 +971,7 @@ async fn run_gan_session(
                     let (changed, removed) = catalog_tracker.diff_and_update(current);
                     if !changed.is_empty() || !removed.is_empty() {
                         let chunks = build_chunked_catalog_msgs(
-                            &state.identity.instance_id,
+                            &ident.instance_id,
                             config.tag_prefix.as_deref(),
                             state.subscription_hub.current_seq(),
                             changed,
@@ -1040,7 +1042,7 @@ async fn run_gan_session(
 
                                 if ack.approved || status_upper == "APPROVED" {
                                     info!(
-                                        instance_id = %state.identity.instance_id,
+                                        instance_id = %ident.instance_id,
                                         resume_from_seq = ack.resume_from_seq,
                                         "GAN tunnel approved by SureAugen"
                                     );
@@ -1057,7 +1059,7 @@ async fn run_gan_session(
                                         if let Some(overflow) = overflow_to_send.take() {
                                             if !overflow.is_empty() {
                                                 let chunks = build_chunked_catalog_msgs(
-                                                    &state.identity.instance_id,
+                                                    &ident.instance_id,
                                                     config.tag_prefix.as_deref(),
                                                     state.subscription_hub.current_seq(),
                                                     overflow,
@@ -1108,7 +1110,7 @@ async fn run_gan_session(
                                                 catalog_tracker.reset_from(&catalog);
                                                 secs_since_catalog = 0;
                                                 let chunks = build_chunked_catalog_msgs(
-                                                    &state.identity.instance_id,
+                                                    &ident.instance_id,
                                                     config.tag_prefix.as_deref(),
                                                     replay.current_seq,
                                                     catalog,
@@ -1138,7 +1140,7 @@ async fn run_gan_session(
                                         status_upper
                                     };
                                     info!(
-                                        instance_id = %state.identity.instance_id,
+                                        instance_id = %ident.instance_id,
                                         status = %display_status,
                                         message = ?ack.message,
                                         "GAN tunnel awaiting approval; staying connected"
@@ -1197,7 +1199,7 @@ async fn run_gan_session(
                                     catalog_tracker.reset_from(&catalog);
                                     secs_since_catalog = 0;
                                     let chunks = build_chunked_catalog_msgs(
-                                        &state.identity.instance_id,
+                                        &ident.instance_id,
                                         config.tag_prefix.as_deref(),
                                         state.subscription_hub.current_seq(),
                                         catalog,
@@ -1220,7 +1222,7 @@ async fn run_gan_session(
                             "gan_ping" => {
                                 let pong = serde_json::json!({
                                     "type": "gan_pong",
-                                    "instance_id": state.identity.instance_id,
+                                    "instance_id": ident.instance_id,
                                     "current_seq": state.subscription_hub.current_seq(),
                                 });
                                 if let Err(err) = ws_tx.send(WsMsg::Text(pong.to_string().into())).await {

@@ -1,0 +1,24 @@
+[package]
+name = "suremimi-driver-openprotocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust async Atlas Copco Open Protocol (TCP/IP 4545) tightening controller driver for SureMimi (Power Focus 6000/4000, Ingersoll Rand, Desoutter)"
+
+[dependencies]
+suremimi-core-types.workspace = true
+suremimi-driver-sdk.workspace = true
+openprotocol-rs.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+openprotocol-rs = { version = "0.1", features = ["serde", "simulator"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

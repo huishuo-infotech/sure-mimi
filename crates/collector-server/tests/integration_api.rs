@@ -1233,8 +1233,7 @@ async fn historian_query_api_and_wal_replay_across_restart() {
         // Wait for COV bridge + Historian WAL flush to drain into MemorySink
         tokio::time::sleep(Duration::from_millis(120)).await;
         h1.state
-            .historian
-            .as_ref()
+            .active_historian()
             .unwrap()
             .wait_until_drained(Duration::from_secs(2))
             .await
@@ -2185,8 +2184,7 @@ async fn unicode_and_encoded_paths_historian_validation_and_slow_ws_recovery() {
 
     tokio::time::sleep(Duration::from_millis(120)).await;
     h.state
-        .historian
-        .as_ref()
+        .active_historian()
         .unwrap()
         .wait_until_drained(Duration::from_secs(2))
         .await
@@ -2701,8 +2699,7 @@ async fn gan_outbound_duplex_tunnel_approval_live_deltas_and_reverse_rpc() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     h.state
-        .historian
-        .as_ref()
+        .active_historian()
         .unwrap()
         .wait_until_drained(Duration::from_secs(2))
         .await
@@ -3766,4 +3763,675 @@ drawer:
         .await
         .unwrap();
     assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+}
+
+#[tokio::test]
+async fn dynamic_runtime_config_hot_swaps_historian_enforces_readonly_syncs_core_and_persists() {
+    use std::collections::BTreeMap;
+    use suremimi_collector_server::{
+        apply_core_pulled_runtime, parse_core_runtime_properties, BootstrapRuntimeInfo,
+    };
+    use suremimi_core_types::RuntimeConfig;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "suremimi-runtime-cfg-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let state_path = tmp_dir.join("mimi-state.json");
+
+    // 1. Mock TDengine v3 REST SQL server capturing SQL & responding to SELECT SERVER_VERSION()
+    let captured_sql: Arc<parking_lot::Mutex<Vec<(String, String)>>> =
+        Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured_sql);
+    let td_app = axum::Router::new()
+        .route(
+            "/rest/sql",
+            axum::routing::post({
+                let cap = Arc::clone(&captured_srv);
+                move |body: String| async move {
+                    cap.lock().push(("/rest/sql".to_string(), body));
+                    axum::Json(serde_json::json!({
+                        "code": 0,
+                        "data": [["3.4.0.0.community"]],
+                        "rows": 1
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/rest/sql/{db}",
+            axum::routing::post({
+                let cap = Arc::clone(&captured_srv);
+                move |axum::extract::Path(db): axum::extract::Path<String>, body: String| async move {
+                    cap.lock().push((format!("/rest/sql/{db}"), body));
+                    axum::Json(serde_json::json!({
+                        "code": 0,
+                        "data": [["3.4.0.0.community"]],
+                        "rows": 1
+                    }))
+                }
+            }),
+        );
+    let td_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let td_addr = td_listener.local_addr().unwrap();
+    let td_handle = tokio::spawn(async move {
+        axum::serve(td_listener, td_app).await.unwrap();
+    });
+
+    // 2. Boot collector with memory historian + state_store + runtime context
+    let tag_engine = Arc::new(TagEngine::with_capacity(64, 32));
+    let mut reg = TagRegistration::simple("Plant/Oven/Zone1/PV", DataType::F64);
+    reg.history_enabled = true;
+    let temp_id = tag_engine.register_tag(&reg).unwrap();
+    let mem_sink = Arc::new(MemorySink::new());
+    let hist_cfg = HistorianPipelineConfig::new(WalConfig::new(tmp_dir.clone()));
+    let (pipeline, _) = HistorianPipeline::start_with_memory_sink_replay(hist_cfg, mem_sink.clone()).unwrap();
+    let store = Arc::new(MimiStateStore::new(state_path.clone()));
+    let state = CollectorState::new(tag_engine.clone())
+        .with_historian(Arc::new(pipeline))
+        .with_history_sink(mem_sink)
+        .with_historian_sink_meta("memory", None)
+        .with_state_store(store);
+    state.configure_runtime_context(
+        RuntimeConfig::default(),
+        BootstrapRuntimeInfo {
+            instance_id: "mimi-dyn-01".to_string(),
+            bind_addr: "127.0.0.1:0".to_string(),
+            wal_dir: Some(tmp_dir.display().to_string()),
+            augen_urls: vec!["ws://127.0.0.1:8090/ws/v1/gan/mimi".to_string()],
+            core_url: None,
+            config_dir: None,
+        },
+        Some(tmp_dir.clone()),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let cov_handle = state.spawn_cov_bridge(64);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_router(state.clone());
+    let srv_handle = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 3. Test historian probe against mock TDengine before switching
+    let probe_res: Value = http
+        .post(format!("{base}/api/v1/historian/test"))
+        .json(&serde_json::json!({
+            "historian": {
+                "sink": "tdengine",
+                "tdengine": {
+                    "endpoint_url": format!("http://{td_addr}"),
+                    "database": "suremimi",
+                    "username": "root",
+                    "password": "Secret#Password!"
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(probe_res["ok"], true, "probe_res={probe_res}");
+    assert_eq!(probe_res["server_version"], "3.4.0.0.community");
+
+    // 4. PUT /api/v1/runtime/config: hot-swap historian to TDengine + update node metadata + read_only
+    let put_res: Value = http
+        .put(format!("{base}/api/v1/runtime/config"))
+        .json(&serde_json::json!({
+            "node": {
+                "display_name": "涂装车间主数采",
+                "site": "Plant-SZ",
+                "workshop": "PaintShop"
+            },
+            "server": {
+                "read_only": true
+            },
+            "policy": {
+                "inherit_core_historian": false,
+                "inherit_core_mqtt": true
+            },
+            "historian": {
+                "sink": "tdengine",
+                "enable_sdt": false,
+                "flush_interval_ms": 20,
+                "tdengine": {
+                    "endpoint_url": format!("http://{td_addr}"),
+                    "database": "suremimi",
+                    "super_table": "st_analog",
+                    "username": "root",
+                    "password": "Secret#Password!",
+                    "auto_create_schema": true,
+                    "super_tables": [
+                        { "name": "st_analog", "mode": "narrow", "schema": "numeric", "extra_tags": ["workshop"] }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(put_res["ok"], true, "put_res={put_res}");
+    assert_eq!(put_res["historian_restarted"], true);
+    // Secret MUST be redacted on GET/PUT view
+    assert_eq!(
+        put_res["view"]["effective"]["historian"]["tdengine"]["password"],
+        "***"
+    );
+    assert_eq!(put_res["view"]["secrets_present"]["tdengine_password"], true);
+    assert_eq!(put_res["view"]["active_historian"]["sink"], "tdengine");
+
+    // 5. Verify live write triggers TDengine CREATE STABLE + INSERT through hot-swapped pipeline!
+    tag_engine
+        .write_value(temp_id, &TagValue::F64(188.5), 1_735_000_010_000_000_000, Quality::GOOD)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    state
+        .active_historian()
+        .unwrap()
+        .wait_until_drained(Duration::from_secs(2))
+        .await
+        .unwrap();
+    {
+        let sqls = captured_sql.lock();
+        assert!(
+            sqls.iter().any(|(_, s)| s.contains("CREATE STABLE IF NOT EXISTS `st_analog`")),
+            "expected CREATE STABLE on hot-swapped TDengine sink, got: {sqls:?}"
+        );
+        assert!(
+            sqls.iter().any(|(_, s)| s.contains("INSERT INTO") && s.contains("188.5")),
+            "expected INSERT INTO on hot-swapped TDengine sink, got: {sqls:?}"
+        );
+    }
+
+    // 6. Verify read_only hot toggle blocks POST /api/v1/tags/write with 403
+    let wr_resp = http
+        .post(format!("{base}/api/v1/tags/write"))
+        .json(&serde_json::json!({ "path": "Plant/Oven/Zone1/PV", "value": 190.0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wr_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 7. Re-submit PUT /api/v1/runtime/config with blank password -> existing secret MUST be preserved!
+    let keep_secret_res: Value = http
+        .put(format!("{base}/api/v1/runtime/config"))
+        .json(&serde_json::json!({
+            "server": { "read_only": false },
+            "historian": {
+                "sink": "tdengine",
+                "tdengine": {
+                    "endpoint_url": format!("http://{td_addr}"),
+                    "database": "suremimi",
+                    "super_table": "st_analog",
+                    "username": "root",
+                    "password": ""
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(keep_secret_res["ok"], true);
+    assert_eq!(
+        state.runtime_store.read().effective().historian.tdengine.password.as_deref(),
+        Some("Secret#Password!")
+    );
+
+    // 8. TCP Protocols API (YAML + structured JSON + disk file)
+    let tcp_put: Value = http
+        .put(format!("{base}/api/v1/tcp-protocols"))
+        .json(&serde_json::json!({
+            "restart_worker": false,
+            "channels": {
+                "plc_linksynk": {
+                    "role": "server",
+                    "host": "0.0.0.0",
+                    "port": 9100,
+                    "framing": { "mode": "delimiter", "delimiter": "\\r\\n" }
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tcp_put["channel_count"], 1);
+    assert!(tcp_put["yaml"].as_str().unwrap().contains("plc_linksynk"));
+
+    // 9. Scan Classes API + Tag Config Patch API + Config Export API
+    let sc_put: Value = http
+        .put(format!("{base}/api/v1/scan-classes"))
+        .json(&serde_json::json!({
+            "scan_classes": [
+                { "name": "ultra_50ms", "interval_ms": 50, "mode": "poll" },
+                { "name": "default_1000ms", "interval_ms": 1000, "mode": "poll" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sc_put["scan_classes"].as_array().unwrap().len(), 2);
+
+    let patch_res: Value = http
+        .patch(format!("{base}/api/v1/tags/config"))
+        .json(&serde_json::json!({
+            "path": "Plant/Oven/Zone1/PV",
+            "history_enabled": false,
+            "history_target": "st_oven_custom",
+            "sdt_deviation": 0.25
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_res["ok"], true);
+    assert_eq!(patch_res["updated"], 1);
+    assert!(!tag_engine.is_history_enabled(temp_id));
+
+    let exp_res: Value = http
+        .get(format!("{base}/api/v1/config/export"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(exp_res["runtime_yaml"].as_str().unwrap().contains("PaintShop"));
+    assert!(!exp_res["runtime_yaml"].as_str().unwrap().contains("Secret#Password!"));
+    assert!(exp_res["tcp_protocols_yaml"].as_str().unwrap().contains("plc_linksynk"));
+
+    // 10. Core Config Server property parsing & inheritance guard
+    let core_props = BTreeMap::from([
+        ("suremimi.historian.sink".to_string(), "tdengine".to_string()),
+        (
+            "suremimi.historian.tdengine.endpoint-url".to_string(),
+            "http://10.0.0.99:6041".to_string(),
+        ),
+        (
+            "suremimi.historian.tdengine.database".to_string(),
+            "core_shared_ts".to_string(),
+        ),
+    ]);
+    let core_rt = parse_core_runtime_properties(&core_props);
+    // Because policy.inherit_core_historian == false, applying Core snapshot MUST NOT overwrite local TDengine!
+    let swapped = apply_core_pulled_runtime(&state, core_rt, "hash-core-1".to_string())
+        .await
+        .unwrap();
+    assert!(!swapped);
+    assert_eq!(
+        state.runtime_store.read().effective().historian.tdengine.database.as_deref(),
+        Some("suremimi")
+    );
+
+    // 11. Persistence check: flush & verify mimi-state.json reloads cleanly on a fresh state!
+    state.persist_state();
+    let fresh_engine = Arc::new(TagEngine::with_capacity(64, 32));
+    let _ = fresh_engine.register_tag(&TagRegistration::simple("Plant/Oven/Zone1/PV", DataType::F64));
+    let fresh_state =
+        CollectorState::new(fresh_engine).with_state_store(Arc::new(MimiStateStore::new(state_path)));
+    let _ = fresh_state.restore_persisted_state().unwrap();
+    assert_eq!(
+        fresh_state.runtime_store.read().override_runtime.historian.tdengine.database.as_deref(),
+        Some("suremimi")
+    );
+    assert_eq!(fresh_state.scan_classes.read().len(), 2);
+    assert!(fresh_state.tcp_protocols_yaml.read().contains("plc_linksynk"));
+
+    cov_handle.abort();
+    srv_handle.abort();
+    td_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn historian_groups_periodic_watchdog_dirty_sanitizer_cleanup_and_tags_pagination_end_to_end() {
+    use suremimi_historian::{HistorianPipeline, HistorianPipelineConfig, HistoryPoint, MemorySink, WalConfig};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "suremimi-hist-policy-e2e-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let wal_dir = tmp_dir.join("wal");
+
+    let tag_engine = Arc::new(TagEngine::with_capacity(64, 32));
+    let reg_hist = |path: &str, dt: DataType| {
+        let mut r = TagRegistration::simple(path, dt);
+        r.history_enabled = true;
+        tag_engine.register_tag(&r).unwrap()
+    };
+    let proc_id = reg_hist("Plant/Paint/Oven/Temp", DataType::F64);
+    let energy_id = reg_hist("Plant/Energy/Meter01/PowerKW", DataType::F64);
+    let quiet_id = reg_hist("Plant/Safety/Line1/ValveOpen", DataType::I64);
+    let extra1_id = tag_engine
+        .register_tag(&TagRegistration::simple("Plant/Z/TagA", DataType::F64))
+        .unwrap();
+    let extra2_id = tag_engine
+        .register_tag(&TagRegistration::simple("Plant/Z/TagB", DataType::F64))
+        .unwrap();
+    let _ = (extra1_id, extra2_id);
+
+    let mem_sink = Arc::new(MemorySink::with_max_points_per_tag(2000));
+    let mut hcfg = HistorianPipelineConfig::new(WalConfig::new(wal_dir.clone()));
+    hcfg.enable_sdt = false;
+    hcfg.flush_interval_ms = 20;
+    let pipeline = Arc::new(HistorianPipeline::start(hcfg, mem_sink.clone()).unwrap());
+
+    let state = CollectorState::new(tag_engine.clone())
+        .with_historian(pipeline.clone())
+        .with_history_sink(mem_sink.clone())
+        .with_historian_sink_meta("memory", None);
+
+    let cov_handle = state.spawn_cov_bridge(256);
+    let sched_handle = state.spawn_history_scheduler();
+
+    let app = build_router(state.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Configure Historian Storage Groups & global dirty-data sanitization via PUT /api/v1/historian/groups
+    let grp_put: Value = http
+        .put(format!("{base}/api/v1/historian/groups"))
+        .json(&serde_json::json!({
+            "default_group": "process_onchange",
+            "groups": [
+                {
+                    "name": "process_onchange",
+                    "mode": "on_change",
+                    "min_interval_ms": 0,
+                    "max_gap_ms": 60000,
+                    "deadband_mode": "absolute",
+                    "deadband_value": 1.0,
+                    "min_change": 1.0,
+                    "dirty_data": {
+                        "reject_non_finite": true,
+                        "quality_policy": "transition_only",
+                        "valid_range": [0.0, 300.0],
+                        "sentinel_values": [32767.0, -32768.0],
+                        "max_future_skew_ms": 5000,
+                        "reject_backward_timestamps": true,
+                        "on_violation": "drop"
+                    }
+                },
+                {
+                    "name": "energy_periodic",
+                    "mode": "periodic",
+                    "sample_interval_ms": 100,
+                    "deadband_mode": "none",
+                    "dirty_data": {
+                        "reject_non_finite": true,
+                        "quality_policy": "drop_bad",
+                        "valid_range": [0.0, 10000.0],
+                        "on_violation": "drop"
+                    }
+                },
+                {
+                    "name": "quiet_watchdog",
+                    "mode": "on_change",
+                    "max_gap_ms": 250,
+                    "deadband_mode": "none"
+                }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(grp_put["default_group"], "process_onchange");
+    assert_eq!(grp_put["groups"].as_array().unwrap().len(), 3);
+
+    // 2. Bind per-tag groups live via PATCH /api/v1/tags/config
+    let patch_res: Value = http
+        .patch(format!("{base}/api/v1/tags/config"))
+        .json(&serde_json::json!({
+            "patches": [
+                { "path": "Plant/Energy/Meter01/PowerKW", "history_group": "energy_periodic" },
+                { "path": "Plant/Safety/Line1/ValveOpen", "history_group": "quiet_watchdog" }
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(patch_res["ok"], true);
+    assert_eq!(patch_res["updated"], 2);
+
+    // Verify GET /api/v1/historian/groups reports the active 100ms periodic bucket!
+    let grp_get: Value = http
+        .get(format!("{base}/api/v1/historian/groups"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(grp_get["active_periodic_buckets"]["100"], 1);
+
+    // 3. Seed values:
+    //    - Process tag receives valid point, tiny jitter (filtered by deadband/min_change),
+    //      NaN (dropped), sentinel 32767 (dropped), out-of-range 999 (dropped),
+    //      and repeated BAD spam (only first BAD kept by transition_only!).
+    //    - Energy tag initialized to 420.5 (periodic scheduler should sample it every 100ms even when static!).
+    //    - Quiet tag initialized to 1 and NEVER touched again (max_gap_ms=250 watchdog must keep emitting heartbeats!).
+    let base_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap() - 500_000_000;
+    tag_engine
+        .write_value(energy_id, &TagValue::F64(420.5), base_ns, Quality::GOOD)
+        .unwrap();
+    tag_engine
+        .write_value(quiet_id, &TagValue::I64(1), base_ns, Quality::GOOD)
+        .unwrap();
+
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(180.0), base_ns, Quality::GOOD)
+        .unwrap();
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(180.3), base_ns + 10_000_000, Quality::GOOD)
+        .unwrap(); // filtered by deadband=1.0
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(f64::NAN), base_ns + 20_000_000, Quality::GOOD)
+        .unwrap(); // dropped non_finite
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(32767.0), base_ns + 30_000_000, Quality::GOOD)
+        .unwrap(); // dropped sentinel
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(999.0), base_ns + 40_000_000, Quality::GOOD)
+        .unwrap(); // dropped out_of_range
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(185.0), base_ns + 50_000_000, Quality::GOOD)
+        .unwrap(); // accepted (delta >= 1.0)
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(185.0), base_ns + 60_000_000, Quality::BAD)
+        .unwrap(); // first BAD transition accepted
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(185.0), base_ns + 70_000_000, Quality::BAD)
+        .unwrap(); // duplicate BAD dropped (TagEngine may dedupe same VTQ, so bump value to trigger COV!)
+    tag_engine
+        .write_value(proc_id, &TagValue::F64(186.0), base_ns + 80_000_000, Quality::BAD)
+        .unwrap(); // duplicate BAD with different value -> MUST be dropped by transition_only!
+
+    // Wait ~650ms for periodic sampling (100ms) + silent max_gap watchdog (250ms) + WAL flush
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    pipeline.wait_until_drained(Duration::from_secs(2)).await.unwrap();
+
+    // Verify process tag archived ONLY [180.0 GOOD, 185.0 GOOD, 185.0 BAD] — zero NaN/sentinel/out-of-range/BAD-spam!
+    let proc_pts = mem_sink.query("Plant/Paint/Oven/Temp", None, None, 100);
+    assert_eq!(proc_pts.len(), 3, "unexpected process points: {proc_pts:?}");
+    assert_eq!(proc_pts[0].value, TagValue::F64(180.0));
+    assert_eq!(proc_pts[1].value, TagValue::F64(185.0));
+    assert!(proc_pts[2].quality.is_bad());
+
+    // Verify periodic energy tag collected >= 3 aligned periodic samples despite never changing!
+    let energy_pts = mem_sink.query("Plant/Energy/Meter01/PowerKW", None, None, 100);
+    assert!(
+        energy_pts.len() >= 3,
+        "expected >= 3 periodic samples, got {}",
+        energy_pts.len()
+    );
+    assert!(energy_pts.iter().all(|p| p.value == TagValue::F64(420.5)));
+
+    // Verify completely silent quiet_id received >= 2 points from the true Max-Gap Watchdog!
+    let quiet_pts = mem_sink.query("Plant/Safety/Line1/ValveOpen", None, None, 100);
+    assert!(
+        quiet_pts.len() >= 2,
+        "expected >= 2 points (initial + max_gap heartbeat) on silent tag, got {}",
+        quiet_pts.len()
+    );
+
+    // 4. Verify /api/v1/historian/stats and /metrics expose categorized sanitizer & mode counters!
+    let stats: Value = http
+        .get(format!("{base}/api/v1/historian/stats"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(stats["sanitizer"]["dropped_non_finite"].as_u64().unwrap() >= 1);
+    assert!(stats["sanitizer"]["dropped_sentinel"].as_u64().unwrap() >= 1);
+    assert!(stats["sanitizer"]["dropped_out_of_range"].as_u64().unwrap() >= 1);
+    assert!(stats["sanitizer"]["dropped_quality"].as_u64().unwrap() >= 1);
+    assert!(stats["sanitizer"]["periodic_points"].as_u64().unwrap() >= 3);
+    assert!(stats["sanitizer"]["heartbeat_points"].as_u64().unwrap() >= 1);
+
+    let prom = http
+        .get(format!("{base}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(prom.contains("suremimi_historian_dirty_dropped_total{reason=\"sentinel\"}"));
+    assert!(prom.contains("suremimi_historian_periodic_points_total"));
+    assert!(prom.contains("suremimi_historian_heartbeat_points_total"));
+
+    // 5. Verify retroactive cleanup API (POST /api/v1/historian/cleanup) dry-run + live purge!
+    //    Inject a legacy dirty point directly into MemorySink to simulate pre-existing bad TSDB rows.
+    mem_sink
+        .preload(vec![HistoryPoint::new(
+            proc_id,
+            "Plant/Paint/Oven/Temp",
+            TagValue::F64(9999.0),
+            base_ns - 10_000_000_000,
+            Quality::GOOD,
+        )]);
+    let dry_cleanup: Value = http
+        .post(format!("{base}/api/v1/historian/cleanup"))
+        .json(&serde_json::json!({
+            "tag_path": "Plant/Paint/Oven/Temp",
+            "purge_bad_quality": true,
+            "valid_range": [0.0, 300.0],
+            "dry_run": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(dry_cleanup["dry_run"], true);
+    assert_eq!(dry_cleanup["matched_points"], 2); // 1 BAD + 1 out-of-range 9999.0
+    assert_eq!(dry_cleanup["deleted_points"], 0);
+
+    let live_cleanup: Value = http
+        .post(format!("{base}/api/v1/historian/cleanup"))
+        .json(&serde_json::json!({
+            "tag_path": "Plant/Paint/Oven/Temp",
+            "purge_bad_quality": true,
+            "valid_range": [0.0, 300.0],
+            "dry_run": false
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(live_cleanup["deleted_points"], 2);
+    assert_eq!(
+        mem_sink.query("Plant/Paint/Oven/Temp", None, None, 100).len(),
+        2
+    );
+
+    // 6. Verify GET /api/v1/tags pagination (offset + total + limit + has_more)
+    let page1: Value = http
+        .get(format!("{base}/api/v1/tags?limit=2&offset=0"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page1["total"], 5);
+    assert_eq!(page1["offset"], 0);
+    assert_eq!(page1["limit"], 2);
+    assert_eq!(page1["has_more"], true);
+    assert_eq!(page1["tags"].as_array().unwrap().len(), 2);
+
+    let page2: Value = http
+        .get(format!("{base}/api/v1/tags?limit=2&offset=2"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page2["total"], 5);
+    assert_eq!(page2["has_more"], true);
+    assert_eq!(page2["tags"].as_array().unwrap().len(), 2);
+
+    let page3: Value = http
+        .get(format!("{base}/api/v1/tags?limit=2&offset=4"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(page3["total"], 5);
+    assert_eq!(page3["has_more"], false);
+    assert_eq!(page3["tags"].as_array().unwrap().len(), 1);
+
+    let mut all_paths = std::collections::BTreeSet::new();
+    for page in [&page1, &page2, &page3] {
+        for item in page["tags"].as_array().unwrap() {
+            all_paths.insert(item["path"].as_str().unwrap().to_string());
+        }
+    }
+    assert_eq!(all_paths.len(), 5);
+
+    sched_handle.abort();
+    cov_handle.abort();
+    srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -3,11 +3,17 @@
 
 use crate::error::{HistorianError, Result};
 use crate::point::HistoryPoint;
-use crate::sdt::{SdtBank, SdtConfig};
+use crate::policy::{
+    HistoryCleanupReport, HistoryCleanupRequest, HistoryEvaluatorBank, ResolvedTagHistoryPolicy,
+    SanitizerCounters,
+};
+use crate::sdt::SdtConfig;
 use crate::sink::{HistorySink, MemorySink};
 use crate::wal::{DiskWal, WalConfig, WalStats};
+use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,6 +27,9 @@ use tracing::{debug, warn};
 pub struct HistorianPipelineConfig {
     pub wal: WalConfig,
     pub default_sdt: SdtConfig,
+    /// Optional resolved default policy (when `None`, derived from `enable_sdt` + `default_sdt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_policy: Option<ResolvedTagHistoryPolicy>,
     /// Enable Swinging Door Trending before WAL persistence (`false` = raw lossless passthrough).
     pub enable_sdt: bool,
     /// Maximum points per sink `write_batch` call.
@@ -38,6 +47,7 @@ impl HistorianPipelineConfig {
         Self {
             wal,
             default_sdt: SdtConfig::default(),
+            default_policy: None,
             enable_sdt: true,
             flush_batch_size: 500,
             flush_interval_ms: 100,
@@ -54,6 +64,8 @@ pub struct HistorianMetrics {
     pub archived_points: u64,
     pub delivered_points: u64,
     pub failed_batches: u64,
+    #[serde(default)]
+    pub sanitizer: SanitizerCounters,
     pub wal: WalStats,
 }
 
@@ -76,15 +88,15 @@ impl SharedMetrics {
 }
 
 /// Asynchronous edge historian pipeline:
-/// `ingest -> SDT compression -> Segmented CRC32 Disk WAL -> Backoff Flush Worker -> HistorySink`.
+/// `ingest -> DirtyDataSanitizer + Policy/SDT Evaluator -> Segmented CRC32 Disk WAL -> Backoff Flush Worker -> HistorySink`.
 pub struct HistorianPipeline {
-    enable_sdt: bool,
-    sdt: Mutex<SdtBank>,
+    evaluator: Mutex<HistoryEvaluatorBank>,
+    sink: Arc<dyn HistorySink>,
     wal: Arc<DiskWal>,
     notify: Arc<Notify>,
     metrics: Arc<SharedMetrics>,
     shutdown_tx: watch::Sender<bool>,
-    worker: Option<JoinHandle<()>>,
+    worker: tokio::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HistorianPipeline {
@@ -124,6 +136,7 @@ impl HistorianPipeline {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let worker_wal = Arc::clone(&wal);
+        let worker_sink = Arc::clone(&sink);
         let worker_notify = Arc::clone(&notify);
         let worker_metrics = Arc::clone(&metrics);
         let batch_size = config.flush_batch_size.max(1);
@@ -135,7 +148,7 @@ impl HistorianPipeline {
         let worker = tokio::spawn(async move {
             run_flush_loop(
                 worker_wal,
-                sink,
+                worker_sink,
                 worker_notify,
                 worker_metrics,
                 shutdown_rx,
@@ -147,29 +160,78 @@ impl HistorianPipeline {
             .await;
         });
 
+        let default_policy = config
+            .default_policy
+            .unwrap_or_else(|| ResolvedTagHistoryPolicy::from_sdt(config.enable_sdt, config.default_sdt));
+
         Self {
-            enable_sdt: config.enable_sdt,
-            sdt: Mutex::new(SdtBank::new(config.default_sdt)),
+            evaluator: Mutex::new(HistoryEvaluatorBank::new(default_policy)),
+            sink,
             wal,
             notify,
             metrics,
             shutdown_tx,
-            worker: Some(worker),
+            worker: tokio::sync::Mutex::new(Some(worker)),
         }
     }
 
-    /// Override SDT compression settings for a specific tag.
+    /// Override SDT compression settings for a specific tag (backward-compatible helper).
     pub fn configure_tag_sdt(&self, tag_id: TagId, config: SdtConfig) {
-        self.sdt.lock().set_tag_config(tag_id, config);
+        self.evaluator.lock().set_tag_sdt_config(tag_id, config);
     }
 
-    /// Ingest a single telemetry point through SDT and into the Disk WAL.
-    /// Returns the number of archived points written to the WAL.
+    /// Configure full per-tag historical storage policy (mode, frequency, deadband, min_change,
+    /// max_gap, and dirty-data sanitization rules) live without restarting the pipeline.
+    pub fn configure_tag_policy(&self, tag_id: TagId, policy: ResolvedTagHistoryPolicy) {
+        self.evaluator.lock().set_tag_policy(tag_id, policy);
+    }
+
+    /// Atomically replace all per-tag policy overrides without resetting existing sanitizer/SDT state.
+    pub fn replace_tag_policies(&self, overrides: HashMap<TagId, ResolvedTagHistoryPolicy>) {
+        self.evaluator.lock().replace_tag_policies(overrides);
+    }
+
+    /// Update the default policy for tags without explicit overrides.
+    pub fn set_default_policy(&self, policy: ResolvedTagHistoryPolicy) {
+        self.evaluator.lock().set_default_policy(policy);
+    }
+
+    /// Read the active default policy for tags without explicit overrides.
+    pub fn default_policy(&self) -> ResolvedTagHistoryPolicy {
+        self.evaluator.lock().default_policy()
+    }
+
+    /// Read the effective resolved policy for a tag.
+    pub fn tag_policy(&self, tag_id: TagId) -> ResolvedTagHistoryPolicy {
+        self.evaluator.lock().effective_policy(tag_id)
+    }
+
+    /// Return all tags configured for `periodic` or `hybrid` group sampling, bucketed by `sample_interval_ms`.
+    pub fn periodic_schedule_buckets(&self) -> HashMap<u64, Vec<TagId>> {
+        self.evaluator.lock().periodic_schedule_buckets()
+    }
+
+    /// Return all candidate history tags configured for `periodic` or `hybrid` group sampling
+    /// (including tags inheriting a `periodic`/`hybrid` default policy), bucketed by `sample_interval_ms`.
+    pub fn periodic_schedule_buckets_for(&self, candidate_tags: &[TagId]) -> HashMap<u64, Vec<TagId>> {
+        self.evaluator
+            .lock()
+            .periodic_schedule_buckets_for(candidate_tags)
+    }
+
+    /// Return candidate history tags whose silent period has reached or exceeded `max_gap_ms`.
+    pub fn tags_due_for_heartbeat(&self, now_ns: i64, candidate_tags: &[TagId]) -> Vec<TagId> {
+        self.evaluator
+            .lock()
+            .tags_due_for_heartbeat(now_ns, candidate_tags)
+    }
+
+    /// Ingest a single on-change telemetry point through sanitization + deadband/SDT and into Disk WAL.
     pub fn ingest(&self, point: HistoryPoint) -> Result<usize> {
         self.ingest_batch(&[point])
     }
 
-    /// Ingest a batch of telemetry points through SDT and persist all archived points to the WAL.
+    /// Ingest a batch of on-change telemetry points through sanitization + deadband/SDT and persist to WAL.
     pub fn ingest_batch(&self, points: &[HistoryPoint]) -> Result<usize> {
         if points.is_empty() {
             return Ok(0);
@@ -179,21 +241,69 @@ impl HistorianPipeline {
             .ingested_points
             .fetch_add(points.len() as u64, Ordering::Relaxed);
 
-        let archived: Vec<HistoryPoint> = if self.enable_sdt {
-            let mut sdt = self.sdt.lock();
+        let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let archived: Vec<HistoryPoint> = {
+            let mut eval = self.evaluator.lock();
             let mut out = Vec::with_capacity(points.len());
             for pt in points {
-                out.extend(sdt.push(pt.clone()));
+                out.extend(eval.push_cov(pt.clone(), now_ns));
             }
             out
-        } else {
-            points.to_vec()
         };
 
-        if archived.is_empty() {
+        self.append_archived(archived)
+    }
+
+    /// Ingest a batch of group-aligned periodic samples through sanitization and persist directly to WAL.
+    pub fn ingest_periodic_batch(&self, points: &[HistoryPoint]) -> Result<usize> {
+        if points.is_empty() {
             return Ok(0);
         }
 
+        self.metrics
+            .ingested_points
+            .fetch_add(points.len() as u64, Ordering::Relaxed);
+
+        let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let archived: Vec<HistoryPoint> = {
+            let mut eval = self.evaluator.lock();
+            let mut out = Vec::with_capacity(points.len());
+            for pt in points {
+                out.extend(eval.push_periodic(pt.clone(), now_ns));
+            }
+            out
+        };
+
+        self.append_archived(archived)
+    }
+
+    /// Ingest a batch of max-gap keep-alive heartbeat points through sanitization and persist to WAL.
+    pub fn ingest_heartbeat_batch(&self, points: &[HistoryPoint]) -> Result<usize> {
+        if points.is_empty() {
+            return Ok(0);
+        }
+
+        self.metrics
+            .ingested_points
+            .fetch_add(points.len() as u64, Ordering::Relaxed);
+
+        let now_ns = Utc::now().timestamp_nanos_opt().unwrap_or(0);
+        let archived: Vec<HistoryPoint> = {
+            let mut eval = self.evaluator.lock();
+            let mut out = Vec::with_capacity(points.len());
+            for pt in points {
+                out.extend(eval.push_heartbeat(pt.clone(), now_ns));
+            }
+            out
+        };
+
+        self.append_archived(archived)
+    }
+
+    fn append_archived(&self, archived: Vec<HistoryPoint>) -> Result<usize> {
+        if archived.is_empty() {
+            return Ok(0);
+        }
         let archived_len = archived.len();
         self.wal.append(&archived)?;
         self.metrics
@@ -205,20 +315,16 @@ impl HistorianPipeline {
 
     /// Flush all buffered SDT tail points into the Disk WAL and trigger an immediate flush cycle.
     pub fn flush_sdt(&self) -> Result<usize> {
-        if !self.enable_sdt {
-            return Ok(0);
-        }
-        let pending = self.sdt.lock().flush_all();
-        if pending.is_empty() {
-            return Ok(0);
-        }
-        let count = pending.len();
-        self.wal.append(&pending)?;
-        self.metrics
-            .archived_points
-            .fetch_add(count as u64, Ordering::Relaxed);
-        self.notify.notify_one();
-        Ok(count)
+        let pending = self.evaluator.lock().flush_all();
+        self.append_archived(pending)
+    }
+
+    /// Execute a retroactive dirty-data or retention cleanup against the active [`HistorySink`].
+    pub async fn cleanup_history(
+        &self,
+        req: &HistoryCleanupRequest,
+    ) -> Result<HistoryCleanupReport> {
+        self.sink.cleanup(req).await
     }
 
     /// Nudge the background worker immediately (useful after external sink recovery).
@@ -245,27 +351,35 @@ impl HistorianPipeline {
         }
     }
 
-    /// Current pipeline and Disk WAL metrics.
+    /// Current pipeline, dirty-data sanitizer, and Disk WAL metrics.
     pub fn metrics(&self) -> HistorianMetrics {
         HistorianMetrics {
             ingested_points: self.metrics.ingested_points.load(Ordering::Relaxed),
             archived_points: self.metrics.archived_points.load(Ordering::Relaxed),
             delivered_points: self.metrics.delivered_points.load(Ordering::Relaxed),
             failed_batches: self.metrics.failed_batches.load(Ordering::Relaxed),
+            sanitizer: self.evaluator.lock().counters(),
             wal: self.wal.stats(),
         }
     }
 
-    /// Gracefully flush SDT tails, stop the background flush loop, and sync the Disk WAL.
-    pub async fn shutdown(mut self) -> Result<()> {
+    /// Gracefully flush SDT tails, stop the background flush loop, and sync the Disk WAL
+    /// while holding a shared `&self` reference (used during hot-reconfiguration swaps).
+    pub async fn stop(&self) -> Result<()> {
         let _ = self.flush_sdt();
         let _ = self.shutdown_tx.send(true);
         self.notify.notify_one();
-        if let Some(handle) = self.worker.take() {
+        let handle = self.worker.lock().await.take();
+        if let Some(handle) = handle {
             let _ = handle.await;
         }
         self.wal.sync()?;
         Ok(())
+    }
+
+    /// Gracefully flush SDT tails, stop the background flush loop, and sync the Disk WAL.
+    pub async fn shutdown(self) -> Result<()> {
+        self.stop().await
     }
 }
 

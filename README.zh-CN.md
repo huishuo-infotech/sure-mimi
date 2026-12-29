@@ -43,18 +43,20 @@
 ## 核心能力
 
 - **百万点 64 分片 SoA `TagEngine`**：每点位 24 字节紧凑热槽，支持 UNS 树状路径、UDT 模板批量实例化、绝对/百分比死区 RBE 过滤、内嵌 Rhai 微秒级表达式，以及运行时动态注册内存点与派生点。
-- **GitOps 声明式 YAML ↔ SQLite 配置 + 多环境 Profile + 运行时热重载**：通过 `project.yaml`、`runtime.yaml`、`profiles/<name>.yaml`、`devices.yaml`、`udts.yaml`、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）一站声明运行参数、设备点位表与环境差异；支持 `${ENV:-default}` 安全占位符与 `--profile prod,line-b` 顺序叠加覆写，支持 **`POST /api/v1/config/reload` 与 Unix `SIGHUP` 原子校验并免重启热重载**。
+- **GitOps 声明式 YAML ↔ SQLite 配置 + 统一设备本体 + 多环境 Profile + 运行时热重载**：通过 `project.yaml`、`runtime.yaml`、`profiles/<name>.yaml`、`devices.yaml`、`ontology/*.ontology.yaml`（统一设备本体单一真源，旧 `udts.yaml` 仅只读兼容）、`instances.yaml`、`tags.yaml`（或分目录 `*.yaml`）一站声明运行参数、设备点位表与环境差异；支持 `${ENV:-default}` 安全占位符与 `--profile prod,line-b` 顺序叠加覆写，支持 **`POST /api/v1/config/reload` 与 Unix `SIGHUP` 原子校验并免重启热重载**。
 - **纯 Rust 多协议南向驱动（支持物理写回与 API 热重载）**：
   - **OPC UA（`opcua`）**：泛用第一主力驱动（基于 `async-opcua`），支持 RBE 订阅、安全策略与双向读写。
   - **西门子 S7CommPlus（`s7plus`）**：基于辉烁独立开源的纯 Rust 协议栈 [`s7commplus-rs`](https://crates.io/crates/s7commplus-rs) `v0.3.0`（零 OpenSSL/C 依赖），支持 S7-1200 / S7-1500 / PLCSIM 的 **TLS 1.3/1.2（`rustls`）**、**非 TLS V3 CSI SessionKey**、**Plain V1**、**Auto 自动回退**、密码/UMAC 认证、**原生硬件推送订阅（`CLASS_SUBSCRIPTION = 1001` / `0x33 Notification` + `auto/native/poll` 混合模式，500 点订阅延迟较轮询降低 4.5×）**、在线全局符号寻址与经典 DB 字节访问。
   - **Modbus TCP / RTU-over-TCP / RTU 串口（`modbus`）**：连续寄存器自动合并读计划、大端/字序反转浮点编解码、线圈/寄存器写通，以及零 C 依赖纯 Rust CRC-16 RTU 帧（`modbus+rtu-tcp://` 串口服务器与 Unix `modbus+rtu:///dev/tty...`）。
+  - **Atlas Copco Open Protocol 拧紧枪（`openprotocol`）**：基于辉烁独立开源的纯 Rust 协议栈 [`openprotocol-rs`](https://crates.io/crates/openprotocol-rs)（TCP/IP `4545`，零 C/FFI 依赖），原生推送采集 **Atlas Copco Power Focus 6000/4000**、**Ingersoll Rand IC12D/M & INSIGHTqcx**、**Desoutter** 等拧紧控制器（暴露 `Status/*`、`Result/*` Rev 1–6、`Curve/*` `MID 0900` 二进制曲线、`Alarm/*` `MID 0071` 及可写 `Control/*` 选程序/选 Job/锁枪解锁/VIN 下发/对时控制）。
 - **6 级监控点二次配置 / 派生管线**：
   - 无需重启驱动即可热挂载派生规则：`json_path`（JSON 字段/数组提取）→ `bit_index`（PLC 状态字按位拆包）→ `value_map`（状态码转工程文本）→ Rhai 表达式 / 线性 `scale * x + offset` → `clamp` 限幅 → `round_decimals` 小数保留 → `deadband` 死区过滤。
   - 支持 `/api/v1/derived-tags/preview` 零副作用试算、省略 `target_path` 的原位元数据覆盖，以及强制 **DAG 环路检测**。
 - **零外部依赖 Python 3.12 二开与 YAML 驱动多形态 TCP 桥接引擎**：
   - 既可通过 `POST /api/v1/scripts` 托管运行（内置跨平台 Sidecar Worker、沙箱 `dry-run`、触发深度与源头防环、独立故障隔离与日志追踪），也可作为独立外部脚本运行（仅依赖 Python 3.11+ 标准库，离线工控机开箱即用）。
   - 内置 **`@on_tcp_frame` YAML 驱动多形态 TCP 协议引擎**（`server` / `client` 双角色，`fixed_length` / `delimiter` / `stx_etx` / `length_prefixed` / `header_body` / `raw_chunk` 6 种拆帧 + `fixed_fields` / `delimited_fields` / `regex` / `json` / `raw` 结构化报文对象与对称回包），可直接以单体轻量化脚本完成 PLC/扫码枪/拧紧枪 TCP 报文与外部 MES HTTP API 的边缘交接及本地 SQLite 断网补传（见 [`examples/tcp-mes-bridge/`](examples/tcp-mes-bridge/)）。
-- **边缘历史底座（SDT 压缩 + 磁盘配额 CRC32 WAL + 四大时序库读写与 LTTB/时间桶降采样）**：
+- **边缘历史底座（存储分组 + 入库前脏数据清洗 + 最大空窗保活 + 磁盘配额 CRC32 WAL + 四大时序库读写与事后清理）**：
+  - 支持 YAML 声明命名存储分组（`on_change` 变化触发 / `periodic` 分组定时 / `hybrid` 混合）、与实时采集解耦的历史死区（`none | absolute | percent | sdt`）、最小数值变化（`min_change`）、最小间隔节流（`min_interval_ms`）与后台静默点位**最大空窗时间（`max_gap_ms`）保活看门狗**；内置入库前异常脏数据清洗（`NaN/±Inf`、质量码策略、物理量程 `valid_range`、PLC 异常哨兵值、变化率毛刺确认、时钟回拨/未来偏移拦截与 `drop | clamp | mark_bad` 动作）以及事后时序库清理接口（`POST /api/v1/historian/cleanup` 与定时策略）。
   - 断网本地分段 CRC32 WAL 持久化零丢数，支持 `wal_max_total_bytes`（默认 1 GiB）总磁盘配额 FIFO 最老段环形淘汰（永不撑爆工控机磁盘）；开箱适配 **TDengine v3（多超级表窄表+UDT 宽表+分库路由）**、**QuestDB（HTTP/TCP ILP）**、**InfluxDB v2 & v3** 与 **ClickHouse（自动 MergeTree DDL + `JSONEachRow`）**，且 `/api/v1/historian/query` 全面打通外部时序库直查（离线自动降级内存缓存）与服务端 **LTTB / `bucket_avg` / `bucket_min_max`** 降采样。
 - **标准北向出口与 OT 安全护栏**：
   - **MQTT(S) 3.1.1 与 Eclipse Sparkplug B v1.0**：纯 Rust 实现，支持 **`mqtts://` TLS（`rustls` + 自定义 CA）**、UNS JSON 模式与标准 Sparkplug B Protobuf（`NBIRTH` / `NDATA` / LWT `NDEATH` / `NCMD Rebirth` + 可选 `NCMD`/`DCMD` 写回控制）。
@@ -225,7 +227,7 @@ sure-mimi/
 
 ## 可选生态集成
 
-SureMimi **100% 独立运行**，零绑定任何闭源软件。对于采用 **辉烁科技（Huishuo InfoTech）** 工业软件家族的团队，亦提供可选、默认关闭的扩展参数：
+SureMimi **100% 独立运行**，零绑定任何闭源软件。对于采用 **辉烁科技（Huishuo Tech）** 工业软件家族的团队，亦提供可选、默认关闭的扩展参数：
 - **边端主动反向隧道（`--augen-url`、`--gan-token`）**：支持位于 NAT / 防火墙后的边缘节点主动外连一台或多台 **SureAugen（烁眼）** WebSCADA / HMI 网关（双活高可用），通过全双工 WebSocket 隧道实现增量分片点表同步。
 - **控制面心跳上报（`--core-url`）**：向 **SureCore（烁核）** MOM 控制面上报节点健康心跳。
 

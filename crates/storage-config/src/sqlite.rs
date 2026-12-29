@@ -34,13 +34,20 @@ CREATE TABLE IF NOT EXISTS udts (
     definition_json TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS ontology_types (
+    id TEXT PRIMARY KEY,
+    definition_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS udt_instances (
     base_path TEXT PRIMARY KEY,
     udt_name TEXT NOT NULL,
     device TEXT,
     params_json TEXT NOT NULL,
     history_target TEXT,
-    history_tags_json TEXT NOT NULL DEFAULT '{}'
+    history_tags_json TEXT NOT NULL DEFAULT '{}',
+    history_group TEXT,
+    history_policy_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tags (
@@ -81,6 +88,7 @@ impl SqliteConfigStore {
              DELETE FROM scan_classes;
              DELETE FROM devices;
              DELETE FROM udts;
+             DELETE FROM ontology_types;
              DELETE FROM udt_instances;
              DELETE FROM tags;",
         )?;
@@ -143,20 +151,36 @@ impl SqliteConfigStore {
         }
 
         {
+            let mut stmt =
+                tx.prepare("INSERT INTO ontology_types (id, definition_json) VALUES (?1, ?2)")?;
+            for ot in &config.ontology_types {
+                let json = serde_json::to_string(ot)?;
+                stmt.execute(params![ot.id, json])?;
+            }
+        }
+
+        {
             let mut stmt = tx.prepare(
-                "INSERT INTO udt_instances (base_path, udt_name, device, params_json, history_target, history_tags_json)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO udt_instances (base_path, udt_name, device, params_json, history_target, history_tags_json, history_group, history_policy_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for inst in &config.udt_instances {
                 let params_json = serde_json::to_string(&inst.parameters)?;
                 let history_tags_json = serde_json::to_string(&inst.history_tags)?;
+                let history_policy_json = inst
+                    .history_policy
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()?;
                 stmt.execute(params![
                     inst.base_path,
                     inst.udt_name,
                     inst.device,
                     params_json,
                     inst.history_target,
-                    history_tags_json
+                    history_tags_json,
+                    inst.history_group,
+                    history_policy_json
                 ])?;
             }
         }
@@ -241,10 +265,23 @@ impl SqliteConfigStore {
             }
         }
 
+        let mut ontology_types = Vec::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT definition_json FROM ontology_types ORDER BY id")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                ontology_types.push(serde_json::from_str::<
+                    suremimi_core_types::OntologyObjectTypeConfig,
+                >(&row?)?);
+            }
+        }
+
         let mut udt_instances = Vec::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT base_path, udt_name, device, params_json, history_target, history_tags_json FROM udt_instances ORDER BY base_path",
+                "SELECT base_path, udt_name, device, params_json, history_target, history_tags_json, history_group, history_policy_json FROM udt_instances ORDER BY base_path",
             )?;
             let rows = stmt.query_map([], |row| {
                 Ok((
@@ -254,6 +291,8 @@ impl SqliteConfigStore {
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
                 ))
             })?;
             for row in rows {
@@ -264,10 +303,16 @@ impl SqliteConfigStore {
                     params_json,
                     history_target,
                     history_tags_json,
+                    history_group,
+                    history_policy_json,
                 ) = row?;
                 let parameters: BTreeMap<String, String> = serde_json::from_str(&params_json)?;
                 let history_tags: BTreeMap<String, String> =
                     serde_json::from_str(&history_tags_json).unwrap_or_default();
+                let history_policy = match history_policy_json {
+                    Some(j) if !j.trim().is_empty() => serde_json::from_str(&j).ok(),
+                    _ => None,
+                };
                 udt_instances.push(UdtInstanceConfig {
                     base_path,
                     udt_name,
@@ -275,6 +320,8 @@ impl SqliteConfigStore {
                     parameters,
                     history_target,
                     history_tags,
+                    history_group,
+                    history_policy,
                 });
             }
         }
@@ -308,7 +355,7 @@ impl SqliteConfigStore {
             scan_classes,
             devices,
             udts,
-            ontology_types: Vec::new(),
+            ontology_types,
             udt_instances,
             tags,
             tag_overrides: BTreeMap::new(),
@@ -333,6 +380,12 @@ fn ensure_migrations(conn: &Connection) -> Result<(), StorageConfigError> {
             "ALTER TABLE udt_instances ADD COLUMN history_tags_json TEXT NOT NULL DEFAULT '{}'",
             [],
         )?;
+    }
+    if !existing.iter().any(|c| c == "history_group") {
+        conn.execute("ALTER TABLE udt_instances ADD COLUMN history_group TEXT", [])?;
+    }
+    if !existing.iter().any(|c| c == "history_policy_json") {
+        conn.execute("ALTER TABLE udt_instances ADD COLUMN history_policy_json TEXT", [])?;
     }
     Ok(())
 }
@@ -362,6 +415,8 @@ mod tests {
             parameters: vec!["db".into()],
             history_target: None,
             history_tags: BTreeMap::new(),
+            history_group: None,
+            history_policy: None,
             members: vec![UdtMember {
                 name: "Current".into(),
                 data_type: DataType::F64,
@@ -375,6 +430,8 @@ mod tests {
                 history_enabled: true,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
             }],
         });
 

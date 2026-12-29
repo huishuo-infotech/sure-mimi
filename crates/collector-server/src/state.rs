@@ -10,9 +10,14 @@ use crate::fanout::SubscriptionHub;
 use crate::gan_tunnel::{spawn_gan_tunnel, GanTunnelConfig, GanTunnelStatus};
 use crate::memory_tags::{coerce_tag_value, MemoryTagRegistry, TagKind};
 use crate::mqtt_bridge::{spawn_mqtt_bridge, MqttBridgeConfig, MqttBridgeStatus};
+use crate::runtime_control::{
+    BootstrapRuntimeInfo, RunningMqttHandle, RuntimeConfigStore, SimulatorControlFn,
+    WiredHistorian,
+};
 use crate::scripts::{PythonWorkerConfig, ScriptManager};
 use crate::state_store::{
     AppliedSyncRevision, MemoryTagDefinition, MimiStateStore, PersistedState, RestoreSummary,
+    TagRuntimePatch,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -20,11 +25,18 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use suremimi_core_types::{CovEvent, DataType, Quality, TagValue};
-use suremimi_historian::{CachedHistorySink, HistorianPipeline, HistoryPoint, MemorySink, SdtConfig};
+use suremimi_core_types::{
+    CovEvent, DataType, HistoryStorageMode, Quality, RuntimeConfig, ScanClassConfig, TagDefinition,
+    TagValue, UdtDefinition,
+};
+use suremimi_historian::{
+    CachedHistorySink, HistorianPipeline, HistoryCleanupRequest, HistoryPoint, MemorySink,
+    SdtConfig,
+};
 use suremimi_tag_engine::TagEngine;
 use tracing::{debug, info, warn};
 
@@ -159,15 +171,22 @@ pub struct CoreHeartbeatPayload {
     pub metadata: CoreHeartbeatMetadata,
 }
 
+/// Atomic slot holding the currently active Historian pipeline, memory cache, external reader,
+/// and observability metadata so `PUT /api/v1/runtime/config` can hot-swap sinks with zero downtime.
+#[derive(Clone, Default)]
+pub struct HistorianSlot {
+    pub pipeline: Option<Arc<HistorianPipeline>>,
+    pub memory_sink: Option<Arc<MemorySink>>,
+    pub history_reader: Option<Arc<CachedHistorySink>>,
+    pub sink_name: String,
+    pub sink_target: Option<String>,
+}
+
 /// Shared handle cloned into every Axum route handler and WebSocket session.
 #[derive(Clone)]
 pub struct CollectorState {
     pub tag_engine: Arc<TagEngine>,
-    pub historian: Option<Arc<HistorianPipeline>>,
-    pub history_sink: Option<Arc<MemorySink>>,
-    pub history_reader: Option<Arc<CachedHistorySink>>,
-    pub historian_sink_name: String,
-    pub historian_sink_target: Option<String>,
+    pub historian_slot: Arc<RwLock<HistorianSlot>>,
     pub state_store: Option<Arc<MimiStateStore>>,
     pub subscription_hub: Arc<SubscriptionHub>,
     pub memory_tags: Arc<MemoryTagRegistry>,
@@ -182,27 +201,72 @@ pub struct CollectorState {
     pub gan_tunnel_status: Arc<RwLock<Option<GanTunnelStatus>>>,
     pub gan_tunnel_statuses: Arc<RwLock<BTreeMap<String, GanTunnelStatus>>>,
     pub mqtt_bridge_status: Arc<RwLock<Option<MqttBridgeStatus>>>,
+    /// Managed handle to the active northbound MQTT bridge task (hot-swappable).
+    pub mqtt_handle: Arc<tokio::sync::Mutex<Option<RunningMqttHandle>>>,
+    /// Layered runtime configuration store (base + optional Core Config Server + local overrides).
+    pub runtime_store: Arc<RwLock<RuntimeConfigStore>>,
+    /// Serializes concurrent runtime reconfigurations (`PUT /api/v1/runtime/config` & Core sync).
+    pub runtime_reconfig_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Managed multi-framing TCP protocols YAML (`tcp_protocols.yaml`).
+    pub tcp_protocols_yaml: Arc<RwLock<String>>,
+    /// Global scan classes (`GET / PUT /api/v1/scan-classes`).
+    pub scan_classes: Arc<RwLock<Vec<ScanClassConfig>>>,
+    /// Per-tag runtime overrides (`PATCH /api/v1/tags/config`).
+    pub tag_config_overrides: Arc<RwLock<BTreeMap<String, TagRuntimePatch>>>,
+    /// Optional simulator toggle callback registered by `suremimi-cli`.
+    pub simulator_control: Arc<RwLock<Option<SimulatorControlFn>>>,
+    /// Stored Python worker bootstrap parameters for hot re-enabling via runtime config.
+    pub python_worker_boot: Arc<RwLock<Option<(String, PythonWorkerConfig)>>>,
     pub config_reloader: Option<Arc<dyn ConfigReloader>>,
-    pub identity: NodeIdentity,
+    pub identity: Arc<RwLock<NodeIdentity>>,
     pub driver_count: usize,
     pub started_at_ms: i64,
     /// Optional shared API token protecting all REST & WebSocket endpoints except `/health` and `/ws/v1/worker`.
-    pub api_token: Option<Arc<str>>,
+    pub api_token: Arc<RwLock<Option<Arc<str>>>>,
     /// When `true`, blocks all physical/southbound writes through `POST /api/v1/tags/write` with `403 Forbidden`.
-    pub read_only: bool,
+    pub read_only: Arc<AtomicBool>,
     persist_pending: Arc<AtomicBool>,
+}
+
+fn default_scan_classes() -> Vec<ScanClassConfig> {
+    vec![
+        ScanClassConfig {
+            name: "fast_100ms".to_string(),
+            interval_ms: 100,
+            mode: "poll".to_string(),
+        },
+        ScanClassConfig {
+            name: "default_1000ms".to_string(),
+            interval_ms: 1000,
+            mode: "poll".to_string(),
+        },
+        ScanClassConfig {
+            name: "slow_5000ms".to_string(),
+            interval_ms: 5000,
+            mode: "poll".to_string(),
+        },
+    ]
 }
 
 impl CollectorState {
     /// Construct a new [`CollectorState`] backed by a [`TagEngine`].
     pub fn new(tag_engine: Arc<TagEngine>) -> Self {
+        let default_ident = NodeIdentity::default();
+        let mut rt_store = RuntimeConfigStore::default();
+        rt_store.bootstrap = BootstrapRuntimeInfo {
+            instance_id: default_ident.instance_id.clone(),
+            bind_addr: default_ident.bind_addr.clone(),
+            ..BootstrapRuntimeInfo::default()
+        };
         Self {
             tag_engine,
-            historian: None,
-            history_sink: None,
-            history_reader: None,
-            historian_sink_name: "memory".to_string(),
-            historian_sink_target: None,
+            historian_slot: Arc::new(RwLock::new(HistorianSlot {
+                pipeline: None,
+                memory_sink: None,
+                history_reader: None,
+                sink_name: "memory".to_string(),
+                sink_target: None,
+            })),
             state_store: None,
             subscription_hub: Arc::new(SubscriptionHub::new()),
             memory_tags: Arc::new(MemoryTagRegistry::new()),
@@ -216,42 +280,141 @@ impl CollectorState {
             gan_tunnel_status: Arc::new(RwLock::new(None)),
             gan_tunnel_statuses: Arc::new(RwLock::new(BTreeMap::new())),
             mqtt_bridge_status: Arc::new(RwLock::new(None)),
+            mqtt_handle: Arc::new(tokio::sync::Mutex::new(None)),
+            runtime_store: Arc::new(RwLock::new(rt_store)),
+            runtime_reconfig_lock: Arc::new(tokio::sync::Mutex::new(())),
+            tcp_protocols_yaml: Arc::new(RwLock::new(String::new())),
+            scan_classes: Arc::new(RwLock::new(default_scan_classes())),
+            tag_config_overrides: Arc::new(RwLock::new(BTreeMap::new())),
+            simulator_control: Arc::new(RwLock::new(None)),
+            python_worker_boot: Arc::new(RwLock::new(None)),
             config_reloader: None,
-            identity: NodeIdentity::default(),
+            identity: Arc::new(RwLock::new(default_ident)),
             driver_count: 0,
             started_at_ms: Utc::now().timestamp_millis(),
-            api_token: None,
-            read_only: false,
+            api_token: Arc::new(RwLock::new(None)),
+            read_only: Arc::new(AtomicBool::new(false)),
             persist_pending: Arc::new(AtomicBool::new(false)),
         }
     }
 
+    /// Snapshot current [`NodeIdentity`] safely.
+    pub fn identity_snapshot(&self) -> NodeIdentity {
+        self.identity.read().clone()
+    }
+
+    /// Return the currently active [`HistorianPipeline`] (hot-swappable).
+    pub fn active_historian(&self) -> Option<Arc<HistorianPipeline>> {
+        self.historian_slot.read().pipeline.clone()
+    }
+
+    /// Return the currently active queryable [`MemorySink`].
+    pub fn active_history_sink(&self) -> Option<Arc<MemorySink>> {
+        self.historian_slot.read().memory_sink.clone()
+    }
+
+    /// Return the currently active external [`CachedHistorySink`] reader, if any.
+    pub fn active_history_reader(&self) -> Option<Arc<CachedHistorySink>> {
+        self.historian_slot.read().history_reader.clone()
+    }
+
+    /// Return the current historian sink metadata `(sink_name, sink_target)`.
+    pub fn historian_sink_meta(&self) -> (String, Option<String>) {
+        let g = self.historian_slot.read();
+        (g.sink_name.clone(), g.sink_target.clone())
+    }
+
+    /// Atomically install a freshly wired [`WiredHistorian`] into the live slot.
+    pub fn install_wired_historian(&self, wired: WiredHistorian) {
+        let mut g = self.historian_slot.write();
+        g.pipeline = Some(wired.pipeline);
+        g.memory_sink = Some(wired.memory_cache);
+        g.history_reader = wired.history_reader;
+        g.sink_name = wired.sink_name;
+        g.sink_target = wired.sink_target;
+    }
+
+    /// Return whether write-protection (`read_only`) is currently active.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only.load(Ordering::Acquire)
+    }
+
+    /// Hot-toggle write-protection (`read_only`) mode at runtime.
+    pub fn set_read_only(&self, read_only: bool) {
+        self.read_only.store(read_only, Ordering::Release);
+    }
+
+    /// Return whether API token authentication is currently enforced.
+    pub fn has_api_token(&self) -> bool {
+        self.api_token.read().is_some()
+    }
+
+    /// Hot-update or clear the API bearer/key token at runtime.
+    pub fn set_api_token(&self, token: Option<String>) {
+        let next = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .map(Arc::from);
+        *self.api_token.write() = next;
+    }
+
+    /// Seed baseline [`RuntimeConfig`], bootstrap telemetry, WAL path, and project UDT/Tag metadata
+    /// into [`RuntimeConfigStore`] so runtime hot-reconfiguration has full context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn configure_runtime_context(
+        &self,
+        base_runtime: RuntimeConfig,
+        bootstrap: BootstrapRuntimeInfo,
+        wal_dir: Option<PathBuf>,
+        project_udts: Vec<UdtDefinition>,
+        project_tags: Vec<TagDefinition>,
+        project_scan_classes: Vec<ScanClassConfig>,
+    ) {
+        let mut store = self.runtime_store.write();
+        store.base_runtime = base_runtime;
+        store.bootstrap = bootstrap;
+        store.wal_dir = wal_dir;
+        store.project_udts = project_udts;
+        store.project_tags = project_tags;
+        if !project_scan_classes.is_empty() {
+            *self.scan_classes.write() = project_scan_classes;
+        }
+    }
+
     /// Attach multi-Mimi node identity & topology metadata.
-    pub fn with_identity(mut self, mut identity: NodeIdentity) -> Self {
+    pub fn with_identity(self, mut identity: NodeIdentity) -> Self {
         if identity.role.trim().is_empty() {
             identity.role = "SURE_MIMI".to_string();
         }
-        self.identity = identity;
+        {
+            let mut store = self.runtime_store.write();
+            store.bootstrap.instance_id = identity.instance_id.clone();
+            store.bootstrap.bind_addr = identity.bind_addr.clone();
+            store.bootstrap.core_url = identity.core_url.clone();
+        }
+        *self.identity.write() = identity;
         self
     }
 
     /// Attach an optional [`HistorianPipeline`] (SDT + segmented Disk WAL + sink).
-    pub fn with_historian(mut self, historian: Arc<HistorianPipeline>) -> Self {
-        self.historian = Some(historian);
+    pub fn with_historian(self, historian: Arc<HistorianPipeline>) -> Self {
+        self.historian_slot.write().pipeline = Some(historian);
         self
     }
 
     /// Attach the queryable in-memory [`MemorySink`] backing `GET /api/v1/historian/query`.
-    pub fn with_history_sink(mut self, sink: Arc<MemorySink>) -> Self {
-        self.history_sink = Some(sink);
+    pub fn with_history_sink(self, sink: Arc<MemorySink>) -> Self {
+        self.historian_slot.write().memory_sink = Some(sink);
         self
     }
 
     /// Attach a [`CachedHistorySink`] enabling real external TSDB read queries (TDengine,
     /// QuestDB, InfluxDB, ClickHouse) with automatic offline fallback to the local memory cache.
-    pub fn with_history_reader(mut self, reader: Arc<CachedHistorySink>) -> Self {
-        self.history_sink = Some(Arc::clone(reader.cache()));
-        self.history_reader = Some(reader);
+    pub fn with_history_reader(self, reader: Arc<CachedHistorySink>) -> Self {
+        let mut g = self.historian_slot.write();
+        g.memory_sink = Some(Arc::clone(reader.cache()));
+        g.history_reader = Some(reader);
+        drop(g);
         self
     }
 
@@ -269,12 +432,14 @@ impl CollectorState {
     /// Record the active Historian sink metadata (`memory` | `tdengine` | `questdb`) and optional
     /// sanitized target endpoint (without credentials) for observability APIs.
     pub fn with_historian_sink_meta(
-        mut self,
+        self,
         sink_name: impl Into<String>,
         sink_target: Option<String>,
     ) -> Self {
-        self.historian_sink_name = sink_name.into();
-        self.historian_sink_target = sink_target;
+        let mut g = self.historian_slot.write();
+        g.sink_name = sink_name.into();
+        g.sink_target = sink_target;
+        drop(g);
         self
     }
 
@@ -294,6 +459,7 @@ impl CollectorState {
 
     /// Start the managed Python 3.11+ sidecar script worker against `http_base_url`.
     pub fn start_python_worker(&self, http_base_url: String, config: PythonWorkerConfig) {
+        *self.python_worker_boot.write() = Some((http_base_url.clone(), config.clone()));
         self.script_manager.start_worker(http_base_url, config);
     }
 
@@ -310,23 +476,21 @@ impl CollectorState {
 
     /// Enforce an API bearer/key token across all REST & WebSocket endpoints (except `/health`
     /// and the dedicated token-authenticated `/ws/v1/worker` loopback channel).
-    pub fn with_api_token(mut self, token: Option<String>) -> Self {
-        self.api_token = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-            .map(Arc::from);
+    pub fn with_api_token(self, token: Option<String>) -> Self {
+        self.set_api_token(token);
         self
     }
 
     /// Enable or disable read-only mode (when `true`, `POST /api/v1/tags/write` returns `403 Forbidden`).
-    pub fn with_read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
+    pub fn with_read_only(self, read_only: bool) -> Self {
+        self.set_read_only(read_only);
         self
     }
 
     /// Constant-time verification of a candidate API token against the configured `api_token`.
     pub fn verify_api_token(&self, candidate: &str) -> bool {
-        let Some(expected) = self.api_token.as_deref() else {
+        let guard = self.api_token.read();
+        let Some(expected) = guard.as_deref() else {
             return true;
         };
         let a = expected.as_bytes();
@@ -370,6 +534,7 @@ impl CollectorState {
         spec: DynamicDriverSpec,
     ) -> Result<DriverView, DynamicDriverError> {
         let view = self.driver_manager.upsert_driver(spec, self).await?;
+        crate::runtime_control::sync_historian_tag_policies(self);
         self.persist_state();
         Ok(view)
     }
@@ -476,7 +641,7 @@ impl CollectorState {
 
     /// Number of history points archived into the Historian WAL so far.
     pub fn historian_records_saved(&self) -> u64 {
-        self.historian
+        self.active_historian()
             .as_ref()
             .map(|h| h.metrics().archived_points)
             .unwrap_or(0)
@@ -527,14 +692,15 @@ impl CollectorState {
         let now_ms = Utc::now().timestamp_millis();
         let uptime_ms = now_ms.saturating_sub(self.started_at_ms).max(0) as u64;
         let (device_tag_count, memory_tag_count, derived_tag_count) = self.tag_kind_counts();
+        let ident = self.identity_snapshot();
 
         InstanceInfoResponse {
-            instance_id: self.identity.instance_id.clone(),
-            display_name: self.identity.display_name.clone(),
-            role: self.identity.role.clone(),
-            site: self.identity.site.clone(),
-            workshop: self.identity.workshop.clone(),
-            bind_addr: self.identity.bind_addr.clone(),
+            instance_id: ident.instance_id,
+            display_name: ident.display_name,
+            role: ident.role,
+            site: ident.site,
+            workshop: ident.workshop,
+            bind_addr: ident.bind_addr,
             ws_endpoint: "/ws/v1/tags".to_string(),
             tags_endpoint: "/api/v1/tags".to_string(),
             device_tag_count,
@@ -556,28 +722,29 @@ impl CollectorState {
         let now_ms = Utc::now().timestamp_millis();
         let uptime_ms = now_ms.saturating_sub(self.started_at_ms).max(0) as u64;
         let (device_tag_count, memory_tag_count, derived_tag_count) = self.tag_kind_counts();
+        let ident = self.identity_snapshot();
 
-        let node_type = if self.identity.role.trim().is_empty() {
+        let node_type = if ident.role.trim().is_empty() {
             "SURE_MIMI".to_string()
         } else {
-            self.identity.role.clone()
+            ident.role.clone()
         };
 
-        let endpoint_url = if self.identity.bind_addr.starts_with("http://")
-            || self.identity.bind_addr.starts_with("https://")
+        let endpoint_url = if ident.bind_addr.starts_with("http://")
+            || ident.bind_addr.starts_with("https://")
         {
-            self.identity.bind_addr.clone()
+            ident.bind_addr.clone()
         } else {
-            format!("http://{}", self.identity.bind_addr)
+            format!("http://{}", ident.bind_addr)
         };
 
         CoreHeartbeatPayload {
-            instance_id: self.identity.instance_id.clone(),
+            instance_id: ident.instance_id,
             node_type,
-            display_name: self.identity.display_name.clone(),
+            display_name: ident.display_name,
             endpoint_url,
-            site: self.identity.site.clone(),
-            workshop: self.identity.workshop.clone(),
+            site: ident.site,
+            workshop: ident.workshop,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             status: "ONLINE".to_string(),
             metadata: CoreHeartbeatMetadata {
@@ -633,6 +800,23 @@ impl CollectorState {
         let drivers = self.driver_manager.list_specs();
         let scripts = self.script_manager.snapshot_persisted_scripts();
         let ontology_types = self.list_ontology_yamls();
+        let (runtime_override, runtime_policy) = {
+            let store = self.runtime_store.read();
+            let ov = if store.override_runtime.is_empty() {
+                None
+            } else {
+                Some(store.override_runtime.clone())
+            };
+            (ov, store.policy.clone())
+        };
+        let tcp_yaml_raw = self.tcp_protocols_yaml.read().clone();
+        let tcp_protocols_yaml = if tcp_yaml_raw.trim().is_empty() {
+            None
+        } else {
+            Some(tcp_yaml_raw)
+        };
+        let scan_classes = self.scan_classes.read().clone();
+        let tag_config_overrides = self.tag_config_overrides.read().clone();
 
         PersistedState {
             schema_version: 1,
@@ -643,6 +827,11 @@ impl CollectorState {
             drivers,
             scripts,
             ontology_types,
+            runtime_override,
+            runtime_policy,
+            tcp_protocols_yaml,
+            scan_classes,
+            tag_config_overrides,
         }
     }
 
@@ -736,7 +925,8 @@ impl CollectorState {
                 .register_memory_tag(&path, mt.data_type, mt.record_history)
             {
                 Ok((tag_id, _)) => {
-                    if let (Some(dev), Some(hist)) = (mt.sdt_deviation, &self.historian) {
+                    let active_hist = self.active_historian();
+                    if let (Some(dev), Some(hist)) = (mt.sdt_deviation, active_hist.as_ref()) {
                         hist.configure_tag_sdt(
                             tag_id,
                             SdtConfig {
@@ -775,13 +965,14 @@ impl CollectorState {
         }
 
         let mut derived_rules_restored = 0usize;
+        let active_hist_for_derived = self.active_historian();
         for rule in persisted.derived_rules {
             let rule_id = rule.id.clone();
             match self.derived_engine.upsert_rule_with_hub(
                 rule,
                 &self.tag_engine,
                 &self.memory_tags,
-                self.historian.as_deref(),
+                active_hist_for_derived.as_deref(),
                 Some(&self.subscription_hub),
             ) {
                 Ok(_) => derived_rules_restored += 1,
@@ -804,6 +995,59 @@ impl CollectorState {
         if !persisted.ontology_types.is_empty() {
             *self.ontology_types.write() = persisted.ontology_types;
         }
+
+        // Restore dynamic runtime overrides, policy, TCP protocols, scan classes, and tag overrides
+        {
+            let mut rt_store = self.runtime_store.write();
+            if let Some(ov) = persisted.runtime_override {
+                rt_store.override_runtime = ov;
+            }
+            rt_store.policy = persisted.runtime_policy;
+        }
+        if let Some(tcp_yaml) = persisted.tcp_protocols_yaml {
+            if !tcp_yaml.trim().is_empty() {
+                *self.tcp_protocols_yaml.write() = tcp_yaml.clone();
+                if let Some(path) = crate::runtime_control::resolve_tcp_protocols_file_path(self) {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let _ = std::fs::write(&path, tcp_yaml.as_bytes());
+                }
+            }
+        }
+        if !persisted.scan_classes.is_empty() {
+            *self.scan_classes.write() = persisted.scan_classes;
+        }
+        if !persisted.tag_config_overrides.is_empty() {
+            let hist = self.active_historian();
+            for (path, patch) in &persisted.tag_config_overrides {
+                if let Some(tag_id) = self.tag_engine.lookup(path) {
+                    if patch.deadband_mode.is_some()
+                        || patch.deadband_value.is_some()
+                        || patch.history_enabled.is_some()
+                    {
+                        let _ = self.tag_engine.update_tag_meta(
+                            tag_id,
+                            patch.deadband_mode,
+                            patch.deadband_value,
+                            patch.history_enabled,
+                        );
+                    }
+                    if let (Some(dev), Some(h)) = (patch.sdt_deviation, hist.as_ref()) {
+                        h.configure_tag_sdt(
+                            tag_id,
+                            SdtConfig {
+                                comp_dev: dev,
+                                ..SdtConfig::default()
+                            },
+                        );
+                    }
+                }
+            }
+            *self.tag_config_overrides.write() = persisted.tag_config_overrides;
+        }
+
+        crate::runtime_control::sync_historian_tag_policies(self);
 
         Ok(RestoreSummary {
             memory_tags_restored,
@@ -927,7 +1171,7 @@ impl CollectorState {
         let hub = Arc::clone(&self.subscription_hub);
         let derived = Arc::clone(&self.derived_engine);
         let mem_tags = Arc::clone(&self.memory_tags);
-        let historian = self.historian.clone();
+        let historian_slot = Arc::clone(&self.historian_slot);
         // Use Weak<TagEngine> so this blocking task never forms a reference cycle with
         // TagEngine::cov_sinks (which holds `tx`), allowing clean shutdown on drop.
         let tag_engine_weak = Arc::downgrade(&self.tag_engine);
@@ -971,7 +1215,8 @@ impl CollectorState {
                 // Real-time secondary/derived tag pipeline evaluation
                 derived.evaluate_cov_batch(&batch, &tag_engine, &mem_tags);
 
-                // Archive history-enabled tags into SDT + Disk WAL
+                // Archive history-enabled tags into SDT + Disk WAL (reads latest hot-swapped pipeline)
+                let historian = historian_slot.read().pipeline.clone();
                 if let Some(hist) = &historian {
                     let mut pts = Vec::with_capacity(batch.len());
                     for ev in &batch {
@@ -997,6 +1242,170 @@ impl CollectorState {
                     }
                     if !pts.is_empty() {
                         let _ = hist.ingest_batch(&pts);
+                    }
+                }
+            }
+        })
+    }
+
+    /// Spawn the background Historian scheduler driving:
+    /// 1. Group-aligned `periodic` / `hybrid` sampling (`sample_interval_ms`)
+    /// 2. True silent-tag `max_gap_ms` Keep-Alive Watchdog (eliminates DB gaps on quiet tags)
+    /// 3. Optional scheduled retroactive TSDB dirty-data & retention cleanup (`historian.cleanup`)
+    pub fn spawn_history_scheduler(&self) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(50));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_periodic_slot: std::collections::HashMap<u64, i64> =
+                std::collections::HashMap::new();
+            let mut last_watchdog_ms: i64 = 0;
+            let mut last_cleanup_ms: i64 = Utc::now().timestamp_millis();
+
+            loop {
+                ticker.tick().await;
+                let Some(hist) = state.active_historian() else {
+                    continue;
+                };
+
+                let now_ms = Utc::now().timestamp_millis();
+                let current_ns = now_ns();
+                let run_watchdog = now_ms.saturating_sub(last_watchdog_ms) >= 200;
+                let def_pol = hist.default_policy();
+                let default_is_periodic = matches!(
+                    def_pol.mode,
+                    HistoryStorageMode::Periodic | HistoryStorageMode::Hybrid
+                );
+
+                let history_ids: Option<Vec<_>> = if run_watchdog || default_is_periodic {
+                    let all_ids = state.tag_engine.all_tag_ids();
+                    let mut out = Vec::with_capacity(all_ids.len());
+                    for tid in all_ids {
+                        if state.tag_engine.is_history_enabled(tid)
+                            && state.tag_engine.is_initialized(tid)
+                        {
+                            out.push(tid);
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                };
+
+                // 1. Group-aligned periodic / hybrid sampling
+                let buckets = if let Some(ref ids) = history_ids {
+                    hist.periodic_schedule_buckets_for(ids)
+                } else {
+                    hist.periodic_schedule_buckets()
+                };
+                if !buckets.is_empty() {
+                    let mut periodic_pts = Vec::new();
+                    for (interval_ms, tag_ids) in buckets {
+                        let interval_i64 = interval_ms.max(50) as i64;
+                        let slot = now_ms / interval_i64;
+                        if last_periodic_slot.get(&interval_ms).copied() == Some(slot) {
+                            continue;
+                        }
+                        last_periodic_slot.insert(interval_ms, slot);
+                        let aligned_ns = slot
+                            .saturating_mul(interval_i64)
+                            .saturating_mul(1_000_000);
+                        for tid in tag_ids {
+                            if !state.tag_engine.is_history_enabled(tid)
+                                || !state.tag_engine.is_initialized(tid)
+                            {
+                                continue;
+                            }
+                            let Some(path) = state.tag_engine.resolve(tid) else {
+                                continue;
+                            };
+                            let Some(vtq) = state.tag_engine.read(tid) else {
+                                continue;
+                            };
+                            periodic_pts.push(HistoryPoint::new(
+                                tid,
+                                path,
+                                vtq.value,
+                                aligned_ns,
+                                vtq.quality,
+                            ));
+                        }
+                    }
+                    if !periodic_pts.is_empty() {
+                        let _ = hist.ingest_periodic_batch(&periodic_pts);
+                    }
+                }
+
+                // 2. True Max-Gap Keep-Alive Watchdog (checks every 200ms)
+                if run_watchdog {
+                    last_watchdog_ms = now_ms;
+                    if let Some(ref ids) = history_ids {
+                        let due_ids = hist.tags_due_for_heartbeat(current_ns, ids);
+                        if !due_ids.is_empty() {
+                            let mut hb_pts = Vec::with_capacity(due_ids.len());
+                            for tid in due_ids {
+                                let Some(path) = state.tag_engine.resolve(tid) else {
+                                    continue;
+                                };
+                                let Some(vtq) = state.tag_engine.read(tid) else {
+                                    continue;
+                                };
+                                hb_pts.push(HistoryPoint::new(
+                                    tid,
+                                    path,
+                                    vtq.value,
+                                    current_ns,
+                                    vtq.quality,
+                                ));
+                            }
+                            if !hb_pts.is_empty() {
+                                let _ = hist.ingest_heartbeat_batch(&hb_pts);
+                            }
+                        }
+                    }
+                }
+
+                // 3. Optional scheduled retroactive TSDB dirty-data & retention cleanup
+                let cleanup_cfg = state.runtime_store.read().effective().historian.cleanup;
+                if cleanup_cfg.enabled == Some(true) {
+                    let sched_ms = cleanup_cfg
+                        .schedule_interval_secs
+                        .unwrap_or(3600)
+                        .max(10)
+                        .saturating_mul(1000) as i64;
+                    if now_ms.saturating_sub(last_cleanup_ms) >= sched_ms {
+                        last_cleanup_ms = now_ms;
+                        let before_ms = cleanup_cfg.retention_days.map(|days| {
+                            now_ms.saturating_sub((days as i64).saturating_mul(86_400_000))
+                        });
+                        let req = HistoryCleanupRequest {
+                            tag_path: None,
+                            from_ms: None,
+                            to_ms: None,
+                            before_ms,
+                            purge_bad_quality: cleanup_cfg.purge_bad_quality.unwrap_or(false),
+                            purge_non_finite: cleanup_cfg.purge_non_finite.unwrap_or(true),
+                            valid_range: None,
+                            sentinel_values: Vec::new(),
+                            sentinel_epsilon: None,
+                            dry_run: false,
+                        };
+                        if req.has_any_predicate() {
+                            match hist.cleanup_history(&req).await {
+                                Ok(rep) => {
+                                    if rep.deleted_points > 0 {
+                                        info!(
+                                            sink = %rep.sink,
+                                            deleted = rep.deleted_points,
+                                            "scheduled historian retroactive cleanup completed"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    warn!(%err, "scheduled historian retroactive cleanup failed");
+                                }
+                            }
+                        }
                     }
                 }
             }

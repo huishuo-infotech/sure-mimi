@@ -16,6 +16,8 @@ use suremimi_collector_server::{
 use suremimi_core_types::{DataType, DeviceConfig, ProjectConfig, Quality, TagId};
 use suremimi_driver_modbus::ModbusTcpDriver;
 use suremimi_driver_opcua::OpcUaDriver;
+use suremimi_driver_openprotocol::OpenProtocolDriver;
+use suremimi_driver_s7classic::S7ClassicDriver;
 use suremimi_driver_s7plus::S7PlusDriver;
 use suremimi_driver_sdk::{
     DataValueSnapshot, DriverAuth, DriverEndpointConfig, DriverError, IndustrialDriver,
@@ -55,6 +57,11 @@ pub fn parse_protocol_kind(raw: &str) -> Option<ProtocolKind> {
         "modbus" | "modbus_tcp" | "modbus-tcp" | "modbus+tcp" => Some(ProtocolKind::ModbusTcp),
         "s7plus" | "s7_comm_plus" | "s7-plus" | "s7commplus" | "s7" => {
             Some(ProtocolKind::S7CommPlus)
+        }
+        "s7classic" | "s7_classic" | "s7-classic" | "s7300" | "s7-300" | "s7400" | "s7-400"
+        | "et200s" => Some(ProtocolKind::S7Classic),
+        "openprotocol" | "open_protocol" | "open-protocol" | "atlas" | "tightening" => {
+            Some(ProtocolKind::OpenProtocol)
         }
         "sim" | "simulator" | "simulated" => Some(ProtocolKind::Simulator),
         _ => None,
@@ -152,6 +159,14 @@ fn instantiate_driver(
         ProtocolKind::S7CommPlus => Box::new(
             S7PlusDriver::new(endpoint_cfg)
                 .map_err(|e| format!("S7CommPlus config error: {e}"))?,
+        ),
+        ProtocolKind::S7Classic => Box::new(
+            S7ClassicDriver::new(endpoint_cfg)
+                .map_err(|e| format!("S7Classic config error: {e}"))?,
+        ),
+        ProtocolKind::OpenProtocol => Box::new(
+            OpenProtocolDriver::new(endpoint_cfg)
+                .map_err(|e| format!("OpenProtocol config error: {e}"))?,
         ),
         ProtocolKind::Simulator => Box::new(SimulatedOpcUaDriver::new(endpoint_cfg)),
     };
@@ -300,11 +315,12 @@ pub fn spawn_project_drivers(
             sdt_deviation: None,
             enabled: true,
         };
+        let active_hist = state.active_historian();
         match state.derived_engine.upsert_rule_with_hub(
             req,
             &tag_engine,
             &state.memory_tags,
-            state.historian.as_deref(),
+            active_hist.as_deref(),
             Some(&state.subscription_hub),
         ) {
             Ok(_) => {
@@ -831,6 +847,8 @@ mod tests {
                 history_enabled: false,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
                 entity_path: None,
                 member_name: None,
                 udt_name: None,
@@ -945,6 +963,8 @@ mod tests {
                     history_enabled: false,
                     history_target: None,
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                     entity_path: None,
                     member_name: None,
                     udt_name: None,
@@ -965,6 +985,8 @@ mod tests {
                     history_enabled: false,
                     history_target: None,
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                     entity_path: None,
                     member_name: None,
                     udt_name: None,
@@ -985,6 +1007,8 @@ mod tests {
                     history_enabled: false,
                     history_target: None,
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                     entity_path: None,
                     member_name: None,
                     udt_name: None,
@@ -1005,6 +1029,8 @@ mod tests {
                     history_enabled: false,
                     history_target: None,
                     history_tags: BTreeMap::new(),
+                    history_group: None,
+                    history_policy: None,
                     entity_path: None,
                     member_name: None,
                     udt_name: None,

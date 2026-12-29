@@ -9,6 +9,7 @@ pub mod downsample;
 pub mod error;
 pub mod pipeline;
 pub mod point;
+pub mod policy;
 pub mod router;
 pub mod sdt;
 pub mod sink;
@@ -18,6 +19,10 @@ pub use downsample::{downsample_points, DownsampleMode, HistoryQueryRequest};
 pub use error::{HistorianError, Result};
 pub use pipeline::{HistorianMetrics, HistorianPipeline, HistorianPipelineConfig};
 pub use point::HistoryPoint;
+pub use policy::{
+    resolve_tag_history_policy, HistoryCleanupReport, HistoryCleanupRequest, HistoryEvaluatorBank,
+    ResolvedDirtyDataPolicy, ResolvedTagHistoryPolicy, SanitizerCounters,
+};
 pub use router::{glob_matches, resolve_super_table_specs, HistoryRouter, ResolvedRoute, TagHistoryMeta};
 pub use sdt::{SdtBank, SdtCompressor, SdtConfig};
 pub use sink::{

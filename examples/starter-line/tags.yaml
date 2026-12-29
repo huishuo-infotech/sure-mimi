@@ -11,6 +11,7 @@
   expression: "x * 0.001"
   writable: false
   history_enabled: true
+  history_group: "energy_1s_group"
 
 - path: "Plant/Energy/MainIncomer/MainBreakerCmd"
   data_type: "bool"

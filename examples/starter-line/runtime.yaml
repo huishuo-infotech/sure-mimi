@@ -18,7 +18,40 @@ historian:
   sink: "memory"
   enable_sdt: true
   sdt_deviation: 0.15
-  sdt_max_interval_ms: 10000
+  sdt_min_interval_ms: 100
+  sdt_max_interval_ms: 60000
+  default_group: "process_onchange"
+  groups:
+    - name: "process_onchange"
+      mode: "on_change"
+      min_interval_ms: 200
+      max_gap_ms: 60000
+      deadband_mode: "sdt"
+      deadband_value: 0.15
+      min_change: 0.05
+      dirty_data:
+        reject_non_finite: true
+        quality_policy: "transition_only"
+        sentinel_values: [32767.0, -32768.0, 99999.0]
+        max_future_skew_ms: 5000
+        reject_backward_timestamps: true
+        on_violation: "drop"
+    - name: "energy_1s_group"
+      mode: "periodic"
+      sample_interval_ms: 1000
+      max_gap_ms: 60000
+      deadband_mode: "none"
+      dirty_data:
+        reject_non_finite: true
+        quality_policy: "drop_bad"
+        valid_range: [0.0, 50000.0]
+        on_violation: "drop"
+  cleanup:
+    enabled: false
+    schedule_interval_secs: 3600
+    retention_days: 180
+    purge_bad_quality: false
+    purge_non_finite: true
   flush_batch_size: 500
   flush_interval_ms: 200
   # Shared cross-sink routing rules (TDengine super-table / QuestDB & InfluxDB measurement)
@@ -61,19 +94,19 @@ historian:
         mode: "narrow"
         schema: "numeric"
         extra_tags: ["workshop", "device", "unit", "domain"]
-      # 5. Wide multi-column UDT super-table (auto-derives columns from OvenZone UDT!)
+      # 5. Wide multi-column Ontology super-table (auto-derives columns from OvenZone ontology!)
       - name: "st_oven_zone"
         database: "suremimi_process"
         mode: "wide"
-        udt_name: "OvenZone"
+        ontology_type: "OvenZone"
         align_window_ms: 1000
         carry_forward: true
         extra_tags: ["workshop", "device", "zone"]
-      # 6. Wide multi-column UDT super-table (auto-derives columns from WeldRobot UDT!)
+      # 6. Wide multi-column Ontology super-table (auto-derives columns from WeldRobot ontology!)
       - name: "st_weld_robot"
         database: "suremimi_weld"
         mode: "wide"
-        udt_name: "WeldRobot"
+        ontology_type: "WeldRobot"
         align_window_ms: 1000
         carry_forward: true
         extra_tags: ["workshop", "device", "line"]

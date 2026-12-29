@@ -14,7 +14,10 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use suremimi_core_types::{DataType, Quality, TagValue};
+use suremimi_core_types::{
+    DataType, DeadbandMode, HistoryPolicyOverride, Quality, RuntimeConfig, ScanClassConfig,
+    TagValue,
+};
 use tracing::warn;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -64,6 +67,49 @@ pub struct AppliedSyncRevision {
     pub applied_at_ms: i64,
 }
 
+/// Policy governing whether a SureMimi node inherits factory-wide Historian / MQTT defaults
+/// from SureCore Config Server (`GET /api/v1/platform/config/runtime?service=suremimi`) or
+/// uses node-local explicit settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeControlPolicy {
+    #[serde(default = "default_true")]
+    pub inherit_core_historian: bool,
+    #[serde(default = "default_true")]
+    pub inherit_core_mqtt: bool,
+}
+
+impl Default for RuntimeControlPolicy {
+    fn default() -> Self {
+        Self {
+            inherit_core_historian: true,
+            inherit_core_mqtt: true,
+        }
+    }
+}
+
+/// Persisted per-tag runtime configuration override (applied dynamically via `PATCH /api/v1/tags/config`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TagRuntimePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_target: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub history_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdt_deviation: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadband_mode: Option<DeadbandMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadband_value: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_policy: Option<HistoryPolicyOverride>,
+}
+
 /// Complete durable runtime state stored in `{state_dir}/mimi-state.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -84,6 +130,21 @@ pub struct PersistedState {
     /// Unified Equipment Ontology YAML definitions (`id -> *.ontology.yaml`).
     #[serde(default)]
     pub ontology_types: BTreeMap<String, String>,
+    /// Node-local declarative runtime overrides managed via `PUT /api/v1/runtime/config`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_override: Option<RuntimeConfig>,
+    /// Core Config Server inheritance policy.
+    #[serde(default)]
+    pub runtime_policy: RuntimeControlPolicy,
+    /// Visual/YAML-managed multi-framing TCP protocol channels (`tcp_protocols.yaml`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_protocols_yaml: Option<String>,
+    /// Global scan classes managed via `PUT /api/v1/scan-classes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scan_classes: Vec<ScanClassConfig>,
+    /// Per-tag history / deadband / routing overrides managed via `PATCH /api/v1/tags/config`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tag_config_overrides: BTreeMap<String, TagRuntimePatch>,
 }
 
 impl Default for PersistedState {
@@ -97,6 +158,11 @@ impl Default for PersistedState {
             drivers: Vec::new(),
             scripts: Vec::new(),
             ontology_types: BTreeMap::new(),
+            runtime_override: None,
+            runtime_policy: RuntimeControlPolicy::default(),
+            tcp_protocols_yaml: None,
+            scan_classes: Vec::new(),
+            tag_config_overrides: BTreeMap::new(),
         }
     }
 }

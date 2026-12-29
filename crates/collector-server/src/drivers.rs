@@ -12,9 +12,11 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::time::{Duration, Instant};
-use suremimi_core_types::{DataType, TagId};
+use suremimi_core_types::{DataType, DeadbandMode, HistoryPolicyOverride, TagId};
 use suremimi_driver_modbus::ModbusTcpDriver;
 use suremimi_driver_opcua::OpcUaDriver;
+use suremimi_driver_openprotocol::OpenProtocolDriver;
+use suremimi_driver_s7classic::S7ClassicDriver;
 use suremimi_driver_s7plus::S7PlusDriver;
 use suremimi_driver_sdk::{
     DataValueSnapshot, DriverAuth, DriverEndpointConfig, DriverError, IndustrialDriver,
@@ -253,7 +255,7 @@ pub enum DynamicDriverError {
 }
 
 /// Single southbound tag binding belonging to a [`DynamicDriverSpec`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DynamicDriverTagSpec {
     pub path: String,
     #[serde(
@@ -275,6 +277,20 @@ pub struct DynamicDriverTagSpec {
         alias = "record_history"
     )]
     pub history_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "historyTarget")]
+    pub history_target: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", alias = "historyTags")]
+    pub history_tags: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "deadbandMode")]
+    pub deadband_mode: Option<DeadbandMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "deadbandValue")]
+    pub deadband_value: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "scanClass")]
+    pub scan_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "historyGroup")]
+    pub history_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "historyPolicy")]
+    pub history_policy: Option<HistoryPolicyOverride>,
 }
 
 /// Declarative runtime specification for a hot-reloadable southbound protocol driver
@@ -362,13 +378,29 @@ impl DriverView {
     }
 }
 
-/// Map a protocol string (`"opcua"`, `"modbus_tcp"`, `"s7plus"`, `"simulator"`, etc.) to [`ProtocolKind`].
+/// Map a protocol string (`"opcua"`, `"modbus_tcp"`, `"modbus_rtu"`, `"modbus_rtu_tcp"`,
+/// `"s7plus"`, `"simulator"`, etc.) to [`ProtocolKind`].
 pub fn parse_protocol_kind(raw: &str) -> Option<ProtocolKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "opcua" | "opc_ua" | "opc-ua" => Some(ProtocolKind::OpcUa),
-        "modbus" | "modbus_tcp" | "modbus-tcp" | "modbus+tcp" => Some(ProtocolKind::ModbusTcp),
+        "modbus"
+        | "modbus_tcp"
+        | "modbus-tcp"
+        | "modbus+tcp"
+        | "modbus_rtu"
+        | "modbus-rtu"
+        | "modbus+rtu"
+        | "modbus_rtu_tcp"
+        | "modbus-rtu-tcp"
+        | "rtu"
+        | "rtu_tcp" => Some(ProtocolKind::ModbusTcp),
         "s7plus" | "s7_comm_plus" | "s7-plus" | "s7commplus" | "s7" => {
             Some(ProtocolKind::S7CommPlus)
+        }
+        "s7classic" | "s7_classic" | "s7-classic" | "s7300" | "s7-300" | "s7400" | "s7-400"
+        | "et200s" => Some(ProtocolKind::S7Classic),
+        "openprotocol" | "open_protocol" | "open-protocol" | "atlas" | "tightening" => {
+            Some(ProtocolKind::OpenProtocol)
         }
         "sim" | "simulator" | "simulated" => Some(ProtocolKind::Simulator),
         _ => None,
@@ -495,10 +527,24 @@ fn normalize_and_validate_spec(
 
     let protocol = parse_protocol_kind(&spec.protocol).ok_or_else(|| {
         DynamicDriverError::Validation(format!(
-            "unsupported driver protocol `{}` (expected opcua | modbus_tcp | s7plus | simulator)",
+            "unsupported driver protocol `{}` (expected opcua | modbus_tcp | modbus_rtu | modbus_rtu_tcp | s7plus | s7classic | openprotocol | simulator)",
             spec.protocol
         ))
     })?;
+    let raw_proto_lower = spec.protocol.trim().to_ascii_lowercase();
+    if matches!(
+        raw_proto_lower.as_str(),
+        "modbus_rtu" | "modbus-rtu" | "modbus+rtu" | "rtu"
+    ) && !spec.endpoint.contains("://")
+    {
+        spec.endpoint = format!("modbus+rtu://{}", spec.endpoint);
+    } else if matches!(
+        raw_proto_lower.as_str(),
+        "modbus_rtu_tcp" | "modbus-rtu-tcp" | "rtu_tcp"
+    ) && !spec.endpoint.contains("://")
+    {
+        spec.endpoint = format!("modbus+rtu-tcp://{}", spec.endpoint);
+    }
     spec.protocol = protocol.to_string();
 
     for (idx, tag) in spec.tags.iter_mut().enumerate() {
@@ -532,6 +578,16 @@ fn normalize_and_validate_spec(
         ProtocolKind::S7CommPlus => Box::new(
             S7PlusDriver::new(endpoint_cfg).map_err(|e| {
                 DynamicDriverError::Validation(format!("S7CommPlus config error: {e}"))
+            })?,
+        ),
+        ProtocolKind::S7Classic => Box::new(
+            S7ClassicDriver::new(endpoint_cfg).map_err(|e| {
+                DynamicDriverError::Validation(format!("S7Classic config error: {e}"))
+            })?,
+        ),
+        ProtocolKind::OpenProtocol => Box::new(
+            OpenProtocolDriver::new(endpoint_cfg).map_err(|e| {
+                DynamicDriverError::Validation(format!("OpenProtocol config error: {e}"))
             })?,
         ),
         ProtocolKind::Simulator => Box::new(SimulatedOpcUaDriver::new(endpoint_cfg)),
@@ -626,13 +682,22 @@ impl DriverRuntimeManager {
         for tag in &spec.tags {
             let mut reg = TagRegistration::simple(&tag.path, tag.data_type);
             reg.history_enabled = tag.history_enabled;
+            if let Some(dm) = tag.deadband_mode {
+                reg.deadband_mode = dm;
+            }
+            if let Some(dv) = tag.deadband_value {
+                reg.deadband_value = dv;
+            }
             let tag_id = state
                 .tag_engine
                 .register_tag(&reg)
                 .map_err(|e| DynamicDriverError::TagEngine(e.to_string()))?;
-            let _ = state
-                .tag_engine
-                .update_tag_meta(tag_id, None, None, Some(tag.history_enabled));
+            let _ = state.tag_engine.update_tag_meta(
+                tag_id,
+                tag.deadband_mode,
+                tag.deadband_value,
+                Some(tag.history_enabled),
+            );
             state
                 .subscription_hub
                 .notify_tag_registered(tag_id, &tag.path);

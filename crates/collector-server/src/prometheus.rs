@@ -37,13 +37,14 @@ pub fn render_prometheus_metrics(state: &CollectorState) -> String {
         "# HELP suremimi_build_info Build and node metadata for this SureMimi instance."
     );
     let _ = writeln!(out, "# TYPE suremimi_build_info gauge");
+    let ident = state.identity_snapshot();
     let _ = writeln!(
         out,
         "suremimi_build_info{{version=\"{}\",instance_id=\"{}\",site=\"{}\",workshop=\"{}\"}} 1",
         escape_label_value(env!("CARGO_PKG_VERSION")),
-        escape_label_value(&state.identity.instance_id),
-        escape_label_value(&state.identity.site),
-        escape_label_value(&state.identity.workshop),
+        escape_label_value(&ident.instance_id),
+        escape_label_value(&ident.site),
+        escape_label_value(&ident.workshop),
     );
 
     // Uptime
@@ -171,7 +172,7 @@ pub fn render_prometheus_metrics(state: &CollectorState) -> String {
     }
 
     // Edge Historian (SDT + Disk WAL)
-    if let Some(hist) = &state.historian {
+    if let Some(hist) = state.active_historian() {
         let hm = hist.metrics();
         let _ = writeln!(
             out,
@@ -268,6 +269,92 @@ pub fn render_prometheus_metrics(state: &CollectorState) -> String {
             out,
             "suremimi_historian_wal_evicted_bytes_total {}",
             hm.wal.evicted_bytes
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_dirty_dropped_total Total dirty telemetry points dropped before WAL ingestion by reason."
+        );
+        let _ = writeln!(out, "# TYPE suremimi_historian_dirty_dropped_total counter");
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_dropped_total{{reason=\"non_finite\"}} {}",
+            hm.sanitizer.dropped_non_finite
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_dropped_total{{reason=\"quality\"}} {}",
+            hm.sanitizer.dropped_quality
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_dropped_total{{reason=\"out_of_range\"}} {}",
+            hm.sanitizer.dropped_out_of_range
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_dropped_total{{reason=\"sentinel\"}} {}",
+            hm.sanitizer.dropped_sentinel
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_dropped_total{{reason=\"spike\"}} {}",
+            hm.sanitizer.dropped_spike
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_dropped_total{{reason=\"clock_skew\"}} {}",
+            hm.sanitizer.dropped_clock_skew
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_dirty_clamped_total Total out-of-range telemetry points clamped before archival."
+        );
+        let _ = writeln!(out, "# TYPE suremimi_historian_dirty_clamped_total counter");
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_clamped_total {}",
+            hm.sanitizer.clamped_dirty_points
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_dirty_marked_bad_total Total violated telemetry points downgraded to BAD quality."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE suremimi_historian_dirty_marked_bad_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_dirty_marked_bad_total {}",
+            hm.sanitizer.marked_bad_points
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_periodic_points_total Total group-aligned periodic points archived."
+        );
+        let _ = writeln!(out, "# TYPE suremimi_historian_periodic_points_total counter");
+        let _ = writeln!(
+            out,
+            "suremimi_historian_periodic_points_total {}",
+            hm.sanitizer.periodic_points
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP suremimi_historian_heartbeat_points_total Total max-gap keep-alive heartbeat points archived."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE suremimi_historian_heartbeat_points_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "suremimi_historian_heartbeat_points_total {}",
+            hm.sanitizer.heartbeat_points
         );
     }
 

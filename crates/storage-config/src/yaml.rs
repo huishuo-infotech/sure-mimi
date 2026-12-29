@@ -7,11 +7,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use suremimi_core_types::{
-    DataType, DeadbandMode, DeviceConfig, HistorianRuntimeConfig, HistoryRouteRule,
-    NarrowValueSchema, NodeRuntimeConfig, OntologyObjectTypeConfig, ProfileOverlayConfig,
+    DataType, DeadbandMode, DeviceConfig, DirtyDataAction, DirtyDataPolicyConfig,
+    DirtyQualityPolicy, HistorianRuntimeConfig, HistoryDeadbandMode, HistoryGroupConfig,
+    HistoryPolicyOverride, HistoryRouteRule, HistoryStorageMode, NarrowValueSchema,
+    NodeRuntimeConfig, OntologyObjectTypeConfig, OntologyPropertyConfig, ProfileOverlayConfig,
     ProjectConfig, RuntimeConfig, ScanClassConfig, ServerRuntimeConfig, SuperTableMode,
     TagDefinition, TagOverride, TdengineRuntimeConfig, TdengineSuperTableSpec, UdtDefinition,
-    UdtInstanceConfig, UdtMember,
+    UdtInstanceConfig,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -250,17 +252,20 @@ where
     }
 
     let devices: Vec<DeviceConfig> = load_list_file_and_dir(dir, "devices", &env_lookup)?;
-    let mut udts: Vec<UdtDefinition> = load_list_file_and_dir(dir, "udts", &env_lookup)?;
-    let ontology_types: Vec<OntologyObjectTypeConfig> = load_ontology_types(dir, &env_lookup)?;
-    // Compile unified Equipment Ontology ObjectTypes into UDT definitions (upserting by id/name)
-    for ot in &ontology_types {
-        let compiled = ot.into_udt_definition();
-        if let Some(existing) = udts.iter_mut().find(|u| u.name == compiled.name) {
-            *existing = compiled;
-        } else {
-            udts.push(compiled);
+    // Canonical modeling source of truth: unified Equipment Ontology (`ontology/*.ontology.yaml`).
+    // Legacy `udts.yaml` is loaded read-only for backward compatibility and elevated into `ontology_types`.
+    let mut ontology_types: Vec<OntologyObjectTypeConfig> = load_ontology_types(dir, &env_lookup)?;
+    let legacy_udts: Vec<UdtDefinition> = load_list_file_and_dir(dir, "udts", &env_lookup)?;
+    for legacy in &legacy_udts {
+        if !ontology_types.iter().any(|o| o.id == legacy.name) {
+            ontology_types.push(OntologyObjectTypeConfig::from_legacy_udt(legacy));
         }
     }
+    ontology_types.sort_by(|a, b| a.id.cmp(&b.id));
+    let udts: Vec<UdtDefinition> = ontology_types
+        .iter()
+        .map(OntologyObjectTypeConfig::into_udt_definition)
+        .collect();
     let udt_instances: Vec<UdtInstanceConfig> =
         load_list_file_and_dir(dir, "instances", &env_lookup)?;
     let tags: Vec<TagDefinition> = load_list_file_and_dir(dir, "tags", &env_lookup)?;
@@ -394,6 +399,13 @@ fn apply_profile_overlay(project: &mut ProjectConfig, overlay: &ProfileOverlayCo
             for (k, v) in &ov.history_tags {
                 inst.history_tags.insert(k.clone(), v.clone());
             }
+            if ov.history_group.is_some() {
+                inst.history_group = ov.history_group.clone();
+            }
+            if let Some(ov_pol) = &ov.history_policy {
+                let pol = inst.history_policy.get_or_insert_with(Default::default);
+                pol.merge_from(ov_pol);
+            }
         }
     }
 
@@ -440,6 +452,13 @@ fn merge_tag_override(dst: &mut TagOverride, src: &TagOverride) {
     }
     for (k, v) in &src.history_tags {
         dst.history_tags.insert(k.clone(), v.clone());
+    }
+    if src.history_group.is_some() {
+        dst.history_group = src.history_group.clone();
+    }
+    if let Some(src_pol) = &src.history_policy {
+        let pol = dst.history_policy.get_or_insert_with(Default::default);
+        pol.merge_from(src_pol);
     }
     if src.initial_value.is_some() {
         dst.initial_value = src.initial_value.clone();
@@ -578,15 +597,19 @@ pub fn export_to_dir(
         devices.sort_by(|a, b| a.name.cmp(&b.name));
         fs::write(dir.join("devices.yaml"), serde_yaml::to_string(&devices)?)?;
     }
-    if !config.udts.is_empty() {
-        let mut udts = config.udts.clone();
-        udts.sort_by(|a, b| a.name.cmp(&b.name));
-        fs::write(dir.join("udts.yaml"), serde_yaml::to_string(&udts)?)?;
+    // Export unified Equipment Ontology (`ontology/*.ontology.yaml`) as the single modeling source of truth.
+    // Never emit legacy `udts.yaml`; elevate any programmatic `udts` entries cleanly on export.
+    let mut export_ontologies: Vec<OntologyObjectTypeConfig> = config.ontology_types.clone();
+    for udt in &config.udts {
+        if !export_ontologies.iter().any(|o| o.id == udt.name) {
+            export_ontologies.push(OntologyObjectTypeConfig::from_legacy_udt(udt));
+        }
     }
-    if !config.ontology_types.is_empty() {
+    export_ontologies.sort_by(|a, b| a.id.cmp(&b.id));
+    if !export_ontologies.is_empty() {
         let ont_dir = dir.join("ontology");
         fs::create_dir_all(&ont_dir)?;
-        for ot in &config.ontology_types {
+        for ot in &export_ontologies {
             fs::write(
                 ont_dir.join(format!("{}.ontology.yaml", ot.id)),
                 serde_yaml::to_string(ot)?,
@@ -633,6 +656,40 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
         historian: HistorianRuntimeConfig {
             sink: Some("memory".into()),
             enable_sdt: Some(true),
+            default_group: Some("process_onchange".into()),
+            groups: vec![
+                HistoryGroupConfig {
+                    name: "process_onchange".into(),
+                    mode: HistoryStorageMode::OnChange,
+                    sample_interval_ms: None,
+                    min_interval_ms: Some(200),
+                    max_gap_ms: Some(60_000),
+                    deadband_mode: Some(HistoryDeadbandMode::Sdt),
+                    deadband_value: Some(0.15),
+                    min_change: Some(0.05),
+                    dirty_data: DirtyDataPolicyConfig {
+                        reject_non_finite: Some(true),
+                        quality_policy: Some(DirtyQualityPolicy::TransitionOnly),
+                        sentinel_values: Some(vec![32767.0, -32768.0, 99999.0]),
+                        on_violation: Some(DirtyDataAction::Drop),
+                        ..DirtyDataPolicyConfig::default()
+                    },
+                },
+                HistoryGroupConfig {
+                    name: "energy_1s_group".into(),
+                    mode: HistoryStorageMode::Periodic,
+                    sample_interval_ms: Some(1_000),
+                    min_interval_ms: None,
+                    max_gap_ms: Some(60_000),
+                    deadband_mode: Some(HistoryDeadbandMode::None),
+                    deadband_value: None,
+                    min_change: None,
+                    dirty_data: DirtyDataPolicyConfig {
+                        valid_range: Some([0.0, 50_000.0]),
+                        ..DirtyDataPolicyConfig::default()
+                    },
+                },
+            ],
             tdengine: TdengineRuntimeConfig {
                 endpoint_url: Some("http://127.0.0.1:6041".into()),
                 database: Some("suremimi".into()),
@@ -713,71 +770,112 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
         },
     ];
 
-    cfg.udts = vec![UdtDefinition {
-        name: "WeldRobot".into(),
+    let weld_robot_ontology = OntologyObjectTypeConfig {
+        api_version: "sureaugen.ontology/v1".into(),
+        kind: "ObjectType".into(),
+        id: "WeldRobot".into(),
+        name: Some("WeldRobot".into()),
+        group: Some("Welding".into()),
         description: Some("6-axis automotive spot welding robot".into()),
         parameters: vec!["db".into()],
         history_target: Some("st_weld_robot".into()),
         history_tags: BTreeMap::from([("equipment_type".into(), "WeldRobot".into())]),
-        members: vec![
-            UdtMember {
-                name: "Current".into(),
+        history_group: Some("process_onchange".into()),
+        history_policy: None,
+        properties: vec![
+            OntologyPropertyConfig {
+                key: "Current".into(),
+                label: Some("Weld Current".into()),
+                path: Some("Current".into()),
                 data_type: DataType::F64,
                 unit: Some("A".into()),
+                role: Some("pv".into()),
+                writable: false,
+                source_address_template: Some("\"DB_{{db}}\".WeldCurrent".into()),
+                expression: None,
                 deadband_mode: DeadbandMode::Absolute,
                 deadband_value: 0.2,
                 scan_class: "fast_100ms".into(),
-                source_address_template: Some("\"DB_{{db}}\".WeldCurrent".into()),
-                expression: None,
-                writable: false,
                 history_enabled: true,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: Some(HistoryPolicyOverride {
+                    min_change: Some(0.1),
+                    dirty_data: DirtyDataPolicyConfig {
+                        valid_range: Some([0.0, 25_000.0]),
+                        ..DirtyDataPolicyConfig::default()
+                    },
+                    ..HistoryPolicyOverride::default()
+                }),
+                fallback: None,
             },
-            UdtMember {
-                name: "Voltage".into(),
+            OntologyPropertyConfig {
+                key: "Voltage".into(),
+                label: Some("Weld Voltage".into()),
+                path: Some("Voltage".into()),
                 data_type: DataType::F64,
                 unit: Some("V".into()),
+                role: Some("pv".into()),
+                writable: false,
+                source_address_template: Some("\"DB_{{db}}\".WeldVoltage".into()),
+                expression: None,
                 deadband_mode: DeadbandMode::Absolute,
                 deadband_value: 0.1,
                 scan_class: "fast_100ms".into(),
-                source_address_template: Some("\"DB_{{db}}\".WeldVoltage".into()),
-                expression: None,
-                writable: false,
                 history_enabled: true,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
+                fallback: None,
             },
-            UdtMember {
-                name: "CycleDone".into(),
+            OntologyPropertyConfig {
+                key: "CycleDone".into(),
+                label: Some("Cycle Done".into()),
+                path: Some("CycleDone".into()),
                 data_type: DataType::Bool,
                 unit: None,
+                role: Some("status".into()),
+                writable: false,
+                source_address_template: Some("\"DB_{{db}}\".CycleDone".into()),
+                expression: None,
                 deadband_mode: DeadbandMode::None,
                 deadband_value: 0.0,
                 scan_class: "fast_100ms".into(),
-                source_address_template: Some("\"DB_{{db}}\".CycleDone".into()),
-                expression: None,
-                writable: false,
                 history_enabled: true,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
+                fallback: None,
             },
-            UdtMember {
-                name: "FaultCode".into(),
+            OntologyPropertyConfig {
+                key: "FaultCode".into(),
+                label: Some("Fault Code".into()),
+                path: Some("FaultCode".into()),
                 data_type: DataType::I32,
                 unit: None,
+                role: Some("alarm".into()),
+                writable: false,
+                source_address_template: Some("\"DB_{{db}}\".FaultCode".into()),
+                expression: None,
                 deadband_mode: DeadbandMode::None,
                 deadband_value: 0.0,
                 scan_class: "default_1000ms".into(),
-                source_address_template: Some("\"DB_{{db}}\".FaultCode".into()),
-                expression: None,
-                writable: false,
                 history_enabled: true,
                 history_target: None,
                 history_tags: BTreeMap::new(),
+                history_group: None,
+                history_policy: None,
+                fallback: None,
             },
         ],
-    }];
+        actions: Vec::new(),
+    };
+
+    cfg.udts = vec![weld_robot_ontology.into_udt_definition()];
+    cfg.ontology_types = vec![weld_robot_ontology];
 
     cfg.udt_instances = vec![
         UdtInstanceConfig {
@@ -787,6 +885,8 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
             parameters: BTreeMap::from([("db".into(), "101".into())]),
             history_target: None,
             history_tags: BTreeMap::from([("line".into(), "Line01".into())]),
+            history_group: None,
+            history_policy: None,
         },
         UdtInstanceConfig {
             base_path: "Plant/Weld/Line01/St01/Rob02".into(),
@@ -795,6 +895,8 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
             parameters: BTreeMap::from([("db".into(), "102".into())]),
             history_target: None,
             history_tags: BTreeMap::from([("line".into(), "Line01".into())]),
+            history_group: None,
+            history_policy: None,
         },
     ];
 
@@ -812,6 +914,8 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
         history_enabled: true,
         history_target: Some("st_analog".into()),
         history_tags: BTreeMap::from([("meter".into(), "MainIncomer".into())]),
+        history_group: Some("energy_1s_group".into()),
+        history_policy: None,
         entity_path: None,
         member_name: None,
         udt_name: None,
@@ -1133,5 +1237,82 @@ properties:
         assert_eq!(loaded.udt_instances[0].udt_name, "vfd_fan");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unified_ontology_starter_and_export_never_emit_udts_yaml_and_elevate_legacy_udts() {
+        let make_tmp = |label: &str| {
+            let p = std::env::temp_dir().join(format!(
+                "suremimi_{label}_{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            p
+        };
+        let tmp = make_tmp("unified-ontology-convergence");
+        write_starter_project(&tmp).unwrap();
+
+        // Starter project MUST write ontology/*.ontology.yaml and MUST NOT emit udts.yaml
+        assert!(
+            !tmp.join("udts.yaml").exists(),
+            "starter project must not emit legacy parallel udts.yaml"
+        );
+        assert!(
+            tmp.join("ontology/WeldRobot.ontology.yaml").exists(),
+            "starter project must emit canonical ontology/WeldRobot.ontology.yaml"
+        );
+        let instances_raw = fs::read_to_string(tmp.join("instances.yaml")).unwrap();
+        assert!(
+            instances_raw.contains("ontology_type:"),
+            "instances.yaml must serialize canonical `ontology_type`, got:\n{instances_raw}"
+        );
+        assert!(
+            !instances_raw.contains("udt_name:"),
+            "instances.yaml must not emit legacy `udt_name`"
+        );
+
+        // Legacy project with ONLY `udts.yaml` must load cleanly into `ontology_types` and export as ontology/*.ontology.yaml
+        let legacy_dir = make_tmp("legacy-udts-only");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        fs::write(
+            legacy_dir.join("project.yaml"),
+            "name: legacy-plant\nversion: \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join("udts.yaml"),
+            r#"
+- name: LegacyPump
+  description: Old UDT pump
+  members:
+    - name: FlowRate
+      data_type: f64
+      unit: m3/h
+      history_enabled: true
+"#,
+        )
+        .unwrap();
+        fs::write(
+            legacy_dir.join("instances.yaml"),
+            r#"
+- base_path: "Plant/Util/Pump01"
+  udt_name: "LegacyPump"
+"#,
+        )
+        .unwrap();
+
+        let loaded = load_from_dir(&legacy_dir).unwrap();
+        assert_eq!(loaded.ontology_types.len(), 1);
+        assert_eq!(loaded.ontology_types[0].id, "LegacyPump");
+        assert_eq!(loaded.udts.len(), 1);
+
+        let exported_dir = make_tmp("legacy-udts-exported");
+        export_to_dir(&loaded, &exported_dir).unwrap();
+        assert!(!exported_dir.join("udts.yaml").exists());
+        assert!(exported_dir.join("ontology/LegacyPump.ontology.yaml").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(&legacy_dir);
+        let _ = fs::remove_dir_all(&exported_dir);
     }
 }

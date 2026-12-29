@@ -28,19 +28,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use suremimi_collector_server::{
-    build_router, CollectorState, ConfigReloadReport, ConfigReloader, DriverStatus,
-    GanTunnelConfig, MimiStateStore, MqttBridgeConfig, MqttPayloadFormat, NodeIdentity,
-    PythonWorkerConfig, DEFAULT_HEARTBEAT_INTERVAL,
+    apply_effective_runtime_delta, build_router, spawn_core_config_sync,
+    spawn_mqtt_bridge_with_shutdown, sync_historian_tag_policies, BootstrapRuntimeInfo,
+    CollectorState, ConfigReloadReport, ConfigReloader, DriverStatus, GanTunnelConfig,
+    MimiStateStore, MqttBridgeConfig, MqttPayloadFormat, NodeIdentity, PythonWorkerConfig,
+    RunningMqttHandle, DEFAULT_CORE_CONFIG_SYNC_INTERVAL, DEFAULT_HEARTBEAT_INTERVAL,
 };
 use suremimi_core_types::{
     DataType, HistoryRouteRule, ProjectConfig, Quality, RuntimeConfig, TagId, TagWrite,
     TdengineSuperTableSpec,
 };
 use suremimi_historian::{
-    resolve_super_table_specs, CachedHistorySink, ClickHouseConfig, ClickHouseSink,
-    HistorianPipeline, HistorianPipelineConfig, HistoryRouter, HistorySink, InfluxDbConfig,
-    InfluxDbSink, MemorySink, QuestDbConfig, QuestDbSink, QuestDbTransport, SdtConfig,
-    TdengineConfig, TdengineSink, WalConfig, DEFAULT_WAL_MAX_TOTAL_BYTES,
+    resolve_super_table_specs, resolve_tag_history_policy, CachedHistorySink, ClickHouseConfig,
+    ClickHouseSink, HistorianPipeline, HistorianPipelineConfig, HistoryRouter, HistorySink,
+    InfluxDbConfig, InfluxDbSink, MemorySink, QuestDbConfig, QuestDbSink, QuestDbTransport,
+    SdtConfig, TdengineConfig, TdengineSink, WalConfig, DEFAULT_WAL_MAX_TOTAL_BYTES,
 };
 use suremimi_storage_config::load_from_dir_with_profiles;
 use suremimi_tag_engine::udt::{expand_project_tags, load_project_into_engine};
@@ -62,6 +64,8 @@ const ENV_WAL_MAX_TOTAL_BYTES: &str = "SUREMIMI_WAL_MAX_TOTAL_BYTES";
 const ENV_TLS_CERT: &str = "SUREMIMI_TLS_CERT";
 const ENV_TLS_KEY: &str = "SUREMIMI_TLS_KEY";
 const ENV_CORE_URL: &str = "SUREMIMI_CORE_URL";
+const ENV_CORE_CONFIG_SERVER_URL: &str = "SURECORE_CONFIG_SERVER_URL";
+const ENV_CORE_INTERNAL_SECRET: &str = "SURECORE_INTERNAL_SECRET";
 const ENV_AUGEN_URL: &str = "SUREMIMI_AUGEN_URL";
 const ENV_AUGEN_URLS: &str = "SUREMIMI_AUGEN_URLS";
 const ENV_GAN_TOKEN: &str = "SUREMIMI_GAN_TOKEN";
@@ -1458,8 +1462,20 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
             .unwrap_or(10_000)
             .saturating_mul(1_000_000)
             .min(i64::MAX as u64) as i64,
-        comp_min_interval_ns: 0,
+        comp_min_interval_ns: yaml_rt
+            .historian
+            .sdt_min_interval_ms
+            .unwrap_or(0)
+            .saturating_mul(1_000_000)
+            .min(i64::MAX as u64) as i64,
     };
+    hist_cfg.default_policy = Some(resolve_tag_history_policy(
+        &yaml_rt.historian,
+        hist_cfg.enable_sdt,
+        hist_cfg.default_sdt,
+        None,
+        None,
+    ));
     if let Some(bs) = yaml_rt.historian.flush_batch_size {
         hist_cfg.flush_batch_size = bs.max(1);
     }
@@ -1471,7 +1487,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         &site,
         &workshop,
         &wal_dir,
-        hist_cfg,
+        hist_cfg.clone(),
     )?;
     let replayed_wal_points = wired_hist.replayed_wal_points;
     let historian_sink_summary = match &wired_hist.sink_target {
@@ -1574,6 +1590,139 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
             state_path.display()
         )
     })?;
+
+    // Seed baseline runtime config + bootstrap metadata so GET/PUT /api/v1/runtime/config
+    // and optional SureCore Config Server sync have full context.
+    let augen_urls = resolve_augen_urls(&cfg, yaml_rt);
+    let gan_token = resolve_opt_4(
+        cfg.gan_token.as_deref(),
+        ENV_GAN_TOKEN,
+        yaml_rt.upstream.gan_token.as_deref(),
+    );
+    let gan_tag_prefix = resolve_opt_4(
+        cfg.gan_tag_prefix.as_deref(),
+        ENV_GAN_TAG_PREFIX,
+        yaml_rt.upstream.gan_tag_prefix.as_deref(),
+    );
+    let mut base_runtime = yaml_rt.clone();
+    base_runtime.node.instance_id = Some(instance_id.clone());
+    base_runtime.node.display_name = Some(display_name.clone());
+    base_runtime.node.site = Some(site.clone());
+    base_runtime.node.workshop = Some(workshop.clone());
+    base_runtime.server.bind = Some(actual_addr.to_string());
+    base_runtime.server.api_token = api_token.clone();
+    base_runtime.server.allow_anonymous_lan = Some(allow_anonymous_lan);
+    base_runtime.server.read_only = Some(read_only);
+    base_runtime.server.wal_dir = Some(wal_dir.display().to_string());
+    base_runtime.server.python_bin = python_bin.clone();
+    base_runtime.server.disable_python_worker = Some(disable_python_worker);
+    base_runtime.server.no_sim = Some(no_sim);
+    base_runtime.server.sim_interval_ms = Some(sim_interval_ms);
+    base_runtime.server.tls_cert = tls_cert.clone();
+    base_runtime.server.tls_key = tls_key.clone();
+    base_runtime.historian.sink = Some(
+        resolve_str_4(
+            cfg.historian_sink.as_deref(),
+            ENV_HISTORIAN_SINK,
+            yaml_rt.historian.sink.as_deref(),
+            "memory",
+        )
+        .to_ascii_lowercase(),
+    );
+    base_runtime.historian.wal_max_total_bytes = Some(wal_max_total_bytes);
+    base_runtime.historian.enable_sdt = Some(hist_cfg.enable_sdt);
+    base_runtime.historian.sdt_deviation = Some(hist_cfg.default_sdt.comp_dev);
+    base_runtime.historian.sdt_min_interval_ms =
+        Some((hist_cfg.default_sdt.comp_min_interval_ns.max(0) / 1_000_000) as u64);
+    base_runtime.historian.sdt_max_interval_ms =
+        Some((hist_cfg.default_sdt.comp_max_interval_ns.max(0) / 1_000_000) as u64);
+    base_runtime.historian.flush_batch_size = Some(hist_cfg.flush_batch_size);
+    base_runtime.historian.flush_interval_ms = Some(hist_cfg.flush_interval_ms);
+    if let Some(u) = resolve_opt_4(
+        cfg.tdengine_url.as_deref(),
+        ENV_TDENGINE_URL,
+        yaml_rt.historian.tdengine.endpoint_url.as_deref(),
+    ) {
+        base_runtime.historian.tdengine.endpoint_url = Some(u);
+    }
+    if let Some(d) = resolve_opt_4(
+        cfg.tdengine_db.as_deref(),
+        ENV_TDENGINE_DB,
+        yaml_rt.historian.tdengine.database.as_deref(),
+    ) {
+        base_runtime.historian.tdengine.database = Some(d);
+    }
+    if let Some(st) = resolve_opt_4(
+        cfg.tdengine_supertable.as_deref(),
+        ENV_TDENGINE_SUPERTABLE,
+        yaml_rt.historian.tdengine.super_table.as_deref(),
+    ) {
+        base_runtime.historian.tdengine.super_table = Some(st);
+    }
+    if let Some(u) = resolve_opt_4(
+        cfg.tdengine_user.as_deref(),
+        ENV_TDENGINE_USER,
+        yaml_rt.historian.tdengine.username.as_deref(),
+    ) {
+        base_runtime.historian.tdengine.username = Some(u);
+    }
+    if let Some(p) = resolve_opt_4(
+        cfg.tdengine_pass.as_deref(),
+        ENV_TDENGINE_PASS,
+        yaml_rt.historian.tdengine.password.as_deref(),
+    ) {
+        base_runtime.historian.tdengine.password = Some(p);
+    }
+    if let Some(u) = resolve_opt_4(
+        cfg.mqtt_url.as_deref(),
+        ENV_MQTT_URL,
+        yaml_rt.mqtt.url.as_deref(),
+    ) {
+        base_runtime.mqtt.url = Some(u);
+    }
+    base_runtime.upstream.core_url = core_url.clone();
+    base_runtime.upstream.augen_urls = augen_urls.clone();
+    base_runtime.upstream.gan_token = gan_token.clone();
+    base_runtime.upstream.gan_tag_prefix = gan_tag_prefix.clone();
+
+    let project_udts = loaded_project
+        .as_ref()
+        .map(|p| p.udts.clone())
+        .unwrap_or_default();
+    let project_tags = loaded_project
+        .as_ref()
+        .map(|p| expand_project_tags(p).unwrap_or_else(|_| p.tags.clone()))
+        .unwrap_or_default();
+    let project_scan_classes = loaded_project
+        .as_ref()
+        .map(|p| p.scan_classes.clone())
+        .unwrap_or_default();
+    state.configure_runtime_context(
+        base_runtime.clone(),
+        BootstrapRuntimeInfo {
+            instance_id: instance_id.clone(),
+            bind_addr: actual_addr.to_string(),
+            wal_dir: Some(wal_dir.display().to_string()),
+            augen_urls: augen_urls.clone(),
+            core_url: core_url.clone(),
+            config_dir: cfg.config_dir.as_ref().map(|p| p.display().to_string()),
+        },
+        Some(wal_dir.clone()),
+        project_udts,
+        project_tags,
+        project_scan_classes,
+    );
+
+    // Apply any persisted visual runtime overrides from mimi-state.json right after boot
+    let effective_after_restore = state.runtime_store.read().effective();
+    if effective_after_restore != base_runtime {
+        if let Err(err) =
+            apply_effective_runtime_delta(&state, &base_runtime, &effective_after_restore).await
+        {
+            warn!(%err, "failed to apply persisted runtime overrides on boot; keeping startup baseline");
+        }
+    }
+    sync_historian_tag_policies(&state);
     if restore_summary.memory_tags_restored > 0
         || restore_summary.derived_rules_restored > 0
         || restore_summary.sync_scopes_restored > 0
@@ -1608,7 +1757,9 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     }
 
     // 5. Wire live COV Bridge (TagEngine -> Binary WS Hub + DerivedTagEngine + Historian)
+    //    and background Historian Scheduler (periodic groups + max-gap watchdog + scheduled cleanup)
     let cov_bridge = state.spawn_cov_bridge(256);
+    let history_scheduler = state.spawn_history_scheduler();
 
     // 6. Start southbound drivers (YAML project devices or built-in workshop simulator + persisted dynamic drivers)
     let mut sim_handles = Vec::new();
@@ -1625,24 +1776,29 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     }
     state.start_dynamic_drivers();
 
-    // 7. Optional resilient non-blocking SureCore Control Plane heartbeat (15s)
+    // 7. Optional resilient non-blocking SureCore Control Plane heartbeat (15s) & Config Server sync (30s)
     let heartbeat_handle = core_url.as_ref().map(|url| {
         state.spawn_core_heartbeat(url.clone(), DEFAULT_HEARTBEAT_INTERVAL)
     });
+    let core_config_url = std::env::var(ENV_CORE_CONFIG_SERVER_URL)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| core_url.clone());
+    let core_internal_secret = std::env::var(ENV_CORE_INTERNAL_SECRET)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let core_config_sync_handle = core_config_url.map(|url| {
+        spawn_core_config_sync(
+            state.clone(),
+            url,
+            core_internal_secret,
+            DEFAULT_CORE_CONFIG_SYNC_INTERVAL,
+        )
+    });
 
     // 8. Optional GAN-style edge-initiated full-duplex outgoing WS tunnel(s) to SureAugen (Dual-Homed HA)
-    let augen_urls = resolve_augen_urls(&cfg, yaml_rt);
-    let gan_token = resolve_opt_4(
-        cfg.gan_token.as_deref(),
-        ENV_GAN_TOKEN,
-        yaml_rt.upstream.gan_token.as_deref(),
-    );
-    let gan_tag_prefix = resolve_opt_4(
-        cfg.gan_tag_prefix.as_deref(),
-        ENV_GAN_TAG_PREFIX,
-        yaml_rt.upstream.gan_tag_prefix.as_deref(),
-    );
-
     let gan_handles: Vec<JoinHandle<()>> = if !augen_urls.is_empty() {
         let configs: Vec<GanTunnelConfig> = augen_urls
             .iter()
@@ -1659,83 +1815,89 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     };
 
     // 8b. Optional Northbound MQTT 3.1.1 / Eclipse Sparkplug B v1.0 Publisher
-    let mqtt_url = resolve_opt_4(
-        cfg.mqtt_url.as_deref(),
-        ENV_MQTT_URL,
-        yaml_rt.mqtt.url.as_deref(),
-    );
-    let mqtt_handle = if let Some(broker_url) = mqtt_url {
-        let fmt_str = resolve_str_4(
-            cfg.mqtt_format.as_deref(),
-            ENV_MQTT_FORMAT,
-            yaml_rt.mqtt.format.as_deref(),
-            "json",
+    // (Skip if persisted runtime overrides already launched MQTT via `apply_effective_runtime_delta`)
+    if state.mqtt_handle.lock().await.is_none() {
+        let mqtt_url = resolve_opt_4(
+            cfg.mqtt_url.as_deref(),
+            ENV_MQTT_URL,
+            yaml_rt.mqtt.url.as_deref(),
         );
-        let format = MqttPayloadFormat::parse(&fmt_str).map_err(|e| anyhow::anyhow!(e))?;
-        let qos = cfg
-            .mqtt_qos
-            .or_else(|| {
-                std::env::var(ENV_MQTT_QOS)
-                    .ok()
-                    .and_then(|v| v.trim().parse::<u8>().ok())
-            })
-            .or(yaml_rt.mqtt.qos)
-            .unwrap_or(0)
-            .min(1);
+        if let Some(broker_url) = mqtt_url {
+            let fmt_str = resolve_str_4(
+                cfg.mqtt_format.as_deref(),
+                ENV_MQTT_FORMAT,
+                yaml_rt.mqtt.format.as_deref(),
+                "json",
+            );
+            let format = MqttPayloadFormat::parse(&fmt_str).map_err(|e| anyhow::anyhow!(e))?;
+            let qos = cfg
+                .mqtt_qos
+                .or_else(|| {
+                    std::env::var(ENV_MQTT_QOS)
+                        .ok()
+                        .and_then(|v| v.trim().parse::<u8>().ok())
+                })
+                .or(yaml_rt.mqtt.qos)
+                .unwrap_or(0)
+                .min(1);
 
-        let mut mqtt_cfg = MqttBridgeConfig::new(broker_url);
-        mqtt_cfg.format = format;
-        mqtt_cfg.username = resolve_opt_4(
-            cfg.mqtt_username.as_deref(),
-            ENV_MQTT_USERNAME,
-            yaml_rt.mqtt.username.as_deref(),
-        );
-        mqtt_cfg.password = resolve_opt_4(
-            cfg.mqtt_password.as_deref(),
-            ENV_MQTT_PASSWORD,
-            yaml_rt.mqtt.password.as_deref(),
-        );
-        mqtt_cfg.topic_prefix = resolve_opt_4(
-            cfg.mqtt_topic_prefix.as_deref(),
-            ENV_MQTT_TOPIC_PREFIX,
-            yaml_rt.mqtt.topic_prefix.as_deref(),
-        )
-        .unwrap_or_default();
-        mqtt_cfg.group_id = resolve_opt_4(
-            cfg.mqtt_group_id.as_deref(),
-            ENV_MQTT_GROUP_ID,
-            yaml_rt.mqtt.group_id.as_deref(),
-        )
-        .unwrap_or_default();
-        mqtt_cfg.edge_node_id = resolve_opt_4(
-            cfg.mqtt_node_id.as_deref(),
-            ENV_MQTT_NODE_ID,
-            yaml_rt.mqtt.node_id.as_deref(),
-        )
-        .unwrap_or_default();
-        mqtt_cfg.qos = qos;
-        mqtt_cfg.ca_cert_path = resolve_opt_4(
-            cfg.mqtt_ca_cert.as_deref(),
-            ENV_MQTT_CA_CERT,
-            yaml_rt.mqtt.ca_cert_path.as_deref(),
-        );
-        mqtt_cfg.insecure_skip_verify = resolve_bool_4(
-            cfg.mqtt_insecure_tls,
-            ENV_MQTT_INSECURE_TLS,
-            yaml_rt.mqtt.insecure_skip_verify,
-            false,
-        );
-        mqtt_cfg.allow_write_back = resolve_bool_4(
-            cfg.mqtt_allow_write_back,
-            ENV_MQTT_ALLOW_WRITE_BACK,
-            yaml_rt.mqtt.allow_write_back,
-            false,
-        );
+            let mut mqtt_cfg = MqttBridgeConfig::new(broker_url);
+            mqtt_cfg.format = format;
+            mqtt_cfg.username = resolve_opt_4(
+                cfg.mqtt_username.as_deref(),
+                ENV_MQTT_USERNAME,
+                yaml_rt.mqtt.username.as_deref(),
+            );
+            mqtt_cfg.password = resolve_opt_4(
+                cfg.mqtt_password.as_deref(),
+                ENV_MQTT_PASSWORD,
+                yaml_rt.mqtt.password.as_deref(),
+            );
+            mqtt_cfg.topic_prefix = resolve_opt_4(
+                cfg.mqtt_topic_prefix.as_deref(),
+                ENV_MQTT_TOPIC_PREFIX,
+                yaml_rt.mqtt.topic_prefix.as_deref(),
+            )
+            .unwrap_or_default();
+            mqtt_cfg.group_id = resolve_opt_4(
+                cfg.mqtt_group_id.as_deref(),
+                ENV_MQTT_GROUP_ID,
+                yaml_rt.mqtt.group_id.as_deref(),
+            )
+            .unwrap_or_default();
+            mqtt_cfg.edge_node_id = resolve_opt_4(
+                cfg.mqtt_node_id.as_deref(),
+                ENV_MQTT_NODE_ID,
+                yaml_rt.mqtt.node_id.as_deref(),
+            )
+            .unwrap_or_default();
+            mqtt_cfg.qos = qos;
+            mqtt_cfg.ca_cert_path = resolve_opt_4(
+                cfg.mqtt_ca_cert.as_deref(),
+                ENV_MQTT_CA_CERT,
+                yaml_rt.mqtt.ca_cert_path.as_deref(),
+            );
+            mqtt_cfg.insecure_skip_verify = resolve_bool_4(
+                cfg.mqtt_insecure_tls,
+                ENV_MQTT_INSECURE_TLS,
+                yaml_rt.mqtt.insecure_skip_verify,
+                false,
+            );
+            mqtt_cfg.allow_write_back = resolve_bool_4(
+                cfg.mqtt_allow_write_back,
+                ENV_MQTT_ALLOW_WRITE_BACK,
+                yaml_rt.mqtt.allow_write_back,
+                false,
+            );
 
-        Some(state.spawn_mqtt_bridge(mqtt_cfg))
-    } else {
-        None
-    };
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let join_handle = spawn_mqtt_bridge_with_shutdown(state.clone(), mqtt_cfg, rx);
+            *state.mqtt_handle.lock().await = Some(RunningMqttHandle {
+                shutdown_tx: tx,
+                join_handle,
+            });
+        }
+    }
 
     // 8c. Unix SIGHUP live YAML hot-reload listener (when --config-dir is configured)
     #[cfg(unix)]
@@ -1812,7 +1974,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     println!("  Memory Tags API : {http_scheme}://{actual_addr}/api/v1/memory-tags");
     println!("  Derived Tags API: {http_scheme}://{actual_addr}/api/v1/derived-tags  (preview: /preview)");
     println!("  Scripts API     : {http_scheme}://{actual_addr}/api/v1/scripts  (worker: /worker/status)");
-    println!("  Historian API   : {http_scheme}://{actual_addr}/api/v1/historian/stats  |  /query");
+    println!("  Historian API   : {http_scheme}://{actual_addr}/api/v1/historian/stats  |  /query  |  /groups  |  /cleanup");
     println!("  Config Reload   : POST /api/v1/config/reload (or SIGHUP on Unix)");
     println!("  Sync Receiver   : POST /api/v1/sync/apply  |  GET /api/v1/sync/status");
     if let Some(url) = &core_url {
@@ -1949,8 +2111,11 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     for h in gan_handles {
         h.abort();
     }
-    if let Some(h) = mqtt_handle {
+    if let Some(h) = core_config_sync_handle {
         h.abort();
+    }
+    if let Some(h) = state.mqtt_handle.lock().await.take() {
+        h.stop().await;
     }
     #[cfg(unix)]
     if let Some(h) = sighup_handle {
@@ -1962,7 +2127,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
     for h in yaml_driver_handles.lock().await.drain(..) {
         h.abort();
     }
-    if let Some(hist) = &state.historian {
+    if let Some(hist) = state.active_historian() {
         if let Err(err) = hist.flush_sdt() {
             warn!(%err, "failed to flush Historian SDT tails during shutdown");
         }
@@ -1971,6 +2136,7 @@ async fn run_serve_async(cfg: ServeConfig) -> Result<()> {
         }
     }
     // Drop all TagEngine COV senders so the spawn_blocking COV bridge exits rx.recv() immediately.
+    history_scheduler.abort();
     state.tag_engine.clear_cov_sinks();
     cov_bridge.abort();
     let _ = tokio::time::timeout(Duration::from_millis(500), cov_bridge).await;
@@ -2105,9 +2271,30 @@ impl ConfigReloader for YamlConfigReloader {
         let project = load_from_dir_with_profiles(&self.config_dir, &self.profiles)
             .map_err(|e| format!("YAML validation failed (live config untouched): {e}"))?;
 
-        // 2. Register any newly added tags & UDT instances idempotently into TagEngine
+        // 2. Register any newly added tags & Ontology instances idempotently into TagEngine
         let ids = load_project_into_engine(&project, &self.tag_engine)
             .map_err(|e| format!("failed to register reloaded project tags: {e}"))?;
+        let expanded_tags = expand_project_tags(&project).unwrap_or_else(|_| project.tags.clone());
+        {
+            let mut rt_store = state.runtime_store.write();
+            rt_store.project_udts = project.udts.clone();
+            rt_store.project_tags = expanded_tags;
+            rt_store.base_runtime.historian.default_group =
+                project.runtime.historian.default_group.clone();
+            rt_store.base_runtime.historian.groups = project.runtime.historian.groups.clone();
+            rt_store.base_runtime.historian.dirty_data =
+                project.runtime.historian.dirty_data.clone();
+            rt_store.base_runtime.historian.cleanup = project.runtime.historian.cleanup.clone();
+        }
+        if !project.ontology_types.is_empty() {
+            let mut ont_guard = state.ontology_types.write();
+            for ot in &project.ontology_types {
+                if let Ok(yaml) = serde_yaml::to_string(ot) {
+                    ont_guard.insert(ot.id.clone(), yaml);
+                }
+            }
+        }
+        sync_historian_tag_policies(state);
 
         // 3. Stop previous YAML driver tasks and spawn updated project drivers cleanly
         let mut handles_guard = self.driver_handles.lock().await;
