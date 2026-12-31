@@ -2,6 +2,11 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
+## [0.2.4] - 2026-12-31
+
+### Fixed
+- **GAN Tunnel `tx_frames` Telemetry Flush (`suremimi-collector-server`)**: Flush initial and batched `tx_frames` counters eagerly (first 16 frames, every 64 frames / 200ms, and alongside RPC status updates) so `/api/v1/instance` reflects outbound delta frame counts immediately without sacrificing high-throughput batching.
+
 ## [0.2.3] - 2026-12-31
 
 ### Added

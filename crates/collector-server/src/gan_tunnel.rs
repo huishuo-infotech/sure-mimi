@@ -928,6 +928,8 @@ async fn run_gan_session(
     let mut secs_since_catalog: u64 = 0;
     let mut secs_since_full_scan: u64 = 0;
     let mut pending_tx_frames: u64 = 0;
+    let mut total_tx_flushed: u64 = 0;
+    let mut last_tx_flush = tokio::time::Instant::now();
     let mut last_struct_counts: (usize, usize) = (
         state.tag_engine.tag_count(),
         state.derived_engine.list_rules().len(),
@@ -946,6 +948,18 @@ async fn run_gan_session(
                         }
                         *last_seq = (*last_seq).max(state.subscription_hub.current_seq());
                         pending_tx_frames = pending_tx_frames.saturating_add(1);
+                        if total_tx_flushed < 16
+                            || pending_tx_frames >= 64
+                            || last_tx_flush.elapsed() >= Duration::from_millis(200)
+                        {
+                            let delta = pending_tx_frames;
+                            pending_tx_frames = 0;
+                            total_tx_flushed = total_tx_flushed.saturating_add(delta);
+                            last_tx_flush = tokio::time::Instant::now();
+                            update_status(state, status_key, |s| {
+                                s.tx_frames = s.tx_frames.saturating_add(delta);
+                            });
+                        }
                     }
                     None => {
                         return SessionOutcome::Disconnected {
@@ -964,8 +978,17 @@ async fn run_gan_session(
                                 reason: format!("failed to send gan_rpc_res: {err}"),
                             };
                         }
+                        let tx_delta = pending_tx_frames;
+                        pending_tx_frames = 0;
+                        if tx_delta > 0 {
+                            total_tx_flushed = total_tx_flushed.saturating_add(tx_delta);
+                            last_tx_flush = tokio::time::Instant::now();
+                        }
                         update_status(state, status_key, |s| {
                             s.rpc_handled = s.rpc_handled.saturating_add(1);
+                            if tx_delta > 0 {
+                                s.tx_frames = s.tx_frames.saturating_add(tx_delta);
+                            }
                         });
                     }
                     if refresh_catalog {
@@ -1003,6 +1026,8 @@ async fn run_gan_session(
                 if pending_tx_frames > 0 {
                     let delta = pending_tx_frames;
                     pending_tx_frames = 0;
+                    total_tx_flushed = total_tx_flushed.saturating_add(delta);
+                    last_tx_flush = tokio::time::Instant::now();
                     update_status(state, status_key, |s| {
                         s.tx_frames = s.tx_frames.saturating_add(delta);
                     });
