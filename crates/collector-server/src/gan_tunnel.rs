@@ -927,6 +927,8 @@ async fn run_gan_session(
     catalog_ticker.tick().await;
     let mut secs_since_catalog: u64 = 0;
     let mut secs_since_full_scan: u64 = 0;
+    let mut secs_since_ping: u64 = 0;
+    let mut last_peer_activity = tokio::time::Instant::now();
     let mut pending_tx_frames: u64 = 0;
     let mut total_tx_flushed: u64 = 0;
     let mut last_tx_flush = tokio::time::Instant::now();
@@ -1022,7 +1024,28 @@ async fn run_gan_session(
                     }
                 }
             }
-            _ = catalog_ticker.tick(), if approved => {
+            _ = catalog_ticker.tick() => {
+                // Keepalive & half-open TCP/WS zombie detection (e.g. after upstream SureAugen
+                // rolling restart behind APISIX/NAT). Works in both HANDSHAKING and APPROVED states.
+                if last_peer_activity.elapsed() >= Duration::from_secs(35) {
+                    return SessionOutcome::Disconnected {
+                        was_approved: approved,
+                        reason: "GAN WebSocket keepalive timeout (no Pong/peer activity for 35s)".to_string(),
+                    };
+                }
+                secs_since_ping = secs_since_ping.saturating_add(1);
+                if secs_since_ping >= 15 {
+                    secs_since_ping = 0;
+                    if let Err(err) = ws_tx.send(WsMsg::Ping(Bytes::from_static(b"gan-ka"))).await {
+                        return SessionOutcome::Disconnected {
+                            was_approved: approved,
+                            reason: format!("failed to send keepalive Ping: {err}"),
+                        };
+                    }
+                }
+                if !approved {
+                    continue;
+                }
                 if pending_tx_frames > 0 {
                     let delta = pending_tx_frames;
                     pending_tx_frames = 0;
@@ -1076,6 +1099,9 @@ async fn run_gan_session(
                 }
             }
             maybe_in = ws_rx.next() => {
+                if matches!(maybe_in, Some(Ok(_))) {
+                    last_peer_activity = tokio::time::Instant::now();
+                }
                 match maybe_in {
                     Some(Ok(WsMsg::Ping(payload))) => {
                         if let Err(err) = ws_tx.send(WsMsg::Pong(payload)).await {

@@ -2,6 +2,11 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
+## [0.2.5] - 2026-12-31
+
+### Fixed
+- **GAN Outbound Tunnel Ping/Pong Keepalive & Half-Open Recovery (`suremimi-collector-server`)**: Added periodic 15s WebSocket `Ping` keepalive frames and a 35s peer-activity/Pong watchdog in `gan_tunnel.rs` (active across both `HANDSHAKING` and `APPROVED` states) so low-traffic collectors detect upstream gateway restarts or half-open NAT/APISIX sockets within seconds and auto-reconnect cleanly.
+
 ## [0.2.4] - 2026-12-31
 
 ### Fixed
