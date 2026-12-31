@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 /// Canonical OPC UA ObjectsFolder NodeId.
 pub const OBJECTS_FOLDER_ID: &str = "i=85";
@@ -841,10 +841,168 @@ impl SimAddressSpace {
     }
 }
 
+#[derive(Clone, Debug)]
+enum WildcardBehavior {
+    AnalogSine {
+        base: f64,
+        amp: f64,
+        period_ticks: f64,
+        phase: f64,
+    },
+    Counter {
+        base: i64,
+        step_every_ticks: u64,
+    },
+    PulseBool {
+        period_ticks: u64,
+        duty_ticks: u64,
+        phase_ticks: u64,
+    },
+    Static,
+}
+
+fn fnv1a_u64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn classify_wildcard_node(node_id: &str) -> WildcardBehavior {
+    let h = fnv1a_u64(node_id);
+    let lower = node_id.to_ascii_lowercase();
+    // Skip configuration limits / thresholds / static diagnostics from analog oscillation
+    let is_cfg = lower.contains("limit")
+        || lower.contains("scale")
+        || lower.contains("offset")
+        || lower.contains("hyst")
+        || lower.contains("delay")
+        || lower.contains("time")
+        && !lower.contains("optime")
+        || lower.contains("pn_dev_diag")
+        || lower.contains("if_safe");
+
+    if !is_cfg
+        && (lower.contains("\"aa\"")
+            || lower.contains("/aa/")
+            || lower.contains("actval")
+            || lower.contains("actcurr")
+            || lower.contains("actspd")
+            || lower.contains("actpos")
+            || lower.contains("acttemp")
+            || lower.contains("actfreq")
+            || lower.contains("acttorq")
+            || lower.contains("actload"))
+    {
+        let (base, amp) = if lower.contains("temp") {
+            (145.0 + (h % 45) as f64, 2.5)
+        } else if lower.contains("curr") || lower.contains("amp") {
+            (6.5 + (h % 18) as f64, 1.2)
+        } else if lower.contains("spd") || lower.contains("speed") || lower.contains("freq") {
+            (42.0 + (h % 15) as f64, 1.8)
+        } else if lower.contains("press") {
+            (2.8 + ((h % 35) as f64) * 0.1, 0.25)
+        } else if lower.contains("flow") {
+            (120.0 + (h % 80) as f64, 6.0)
+        } else if lower.contains("lvl") || lower.contains("level") {
+            (62.0 + (h % 25) as f64, 3.0)
+        } else {
+            (35.0 + (h % 60) as f64, 2.2)
+        };
+        return WildcardBehavior::AnalogSine {
+            base,
+            amp,
+            period_ticks: 12.0 + (h % 24) as f64,
+            phase: ((h >> 8) % 628) as f64 / 100.0,
+        };
+    }
+
+    if lower.contains("\"co\"")
+        || lower.contains("/co/")
+        || lower.contains("optime")
+        || lower.contains("cycles")
+        || lower.contains("counter")
+    {
+        return WildcardBehavior::Counter {
+            base: 100 + (h % 5000) as i64,
+            step_every_ticks: 3 + (h % 5),
+        };
+    }
+
+    if (lower.contains("\"sb\"") || lower.contains("/sb/"))
+        && (lower.contains("run")
+            || lower.contains("busy")
+            || lower.contains("occ")
+            || lower.contains("fwd")
+            || lower.contains("move")
+            || lower.contains("s00")
+            || lower.contains("s01")
+            || lower.contains("s10"))
+    {
+        let period = 10 + (h % 16);
+        return WildcardBehavior::PulseBool {
+            period_ticks: period,
+            duty_ticks: (period * 3 / 4).max(4),
+            phase_ticks: (h >> 12) % period,
+        };
+    }
+
+    WildcardBehavior::Static
+}
+
+fn eval_wildcard_behavior(beh: &WildcardBehavior, tick: u64) -> Option<(Value, &'static str)> {
+    match beh {
+        WildcardBehavior::AnalogSine {
+            base,
+            amp,
+            period_ticks,
+            phase,
+        } => {
+            let theta = (tick as f64) * std::f64::consts::TAU / (*period_ticks).max(1.0) + phase;
+            let v = ((*base + *amp * theta.sin()) * 100.0).round() / 100.0;
+            Some((json!(v), "Double"))
+        }
+        WildcardBehavior::Counter {
+            base,
+            step_every_ticks,
+        } => {
+            let inc = (tick / (*step_every_ticks).max(1)) as i64;
+            Some((json!(base.saturating_add(inc)), "Int64"))
+        }
+        WildcardBehavior::PulseBool {
+            period_ticks,
+            duty_ticks,
+            phase_ticks,
+        } => {
+            let pos = (tick + *phase_ticks) % (*period_ticks).max(1);
+            Some((Value::Bool(pos < *duty_ticks), "Boolean"))
+        }
+        WildcardBehavior::Static => None,
+    }
+}
+
+fn default_wildcard_value(node_id: &str) -> (Value, &'static str) {
+    let lower = node_id.to_ascii_lowercase();
+    if lower.contains("\"fv\"") || lower.contains("\"wv\"") || lower.contains("fault") || lower.contains("warn") || lower.contains("err") {
+        (Value::Bool(false), "Boolean")
+    } else if lower.contains("\"il\"") || lower.contains("\"ili\"") || lower.contains("\"ilo\"") || lower.contains("enbl") || lower.contains("rdy") {
+        (Value::Bool(true), "Boolean")
+    } else if lower.contains("\"aa\"") || lower.contains("\"as\"") || lower.contains("act") || lower.contains("set") {
+        (json!(0.0), "Double")
+    } else {
+        (Value::Bool(false), "Boolean")
+    }
+}
+
 /// Built-in realistic OPC UA simulator for Trim/Weld/Paint OEM PLC lines.
 ///
 /// Works out of the box without any external PLC hardware and supports full address space
 /// browsing, node attribute/reference inspection, typed writes, and live RBE subscriptions.
+/// When `extra.wildcard_sim = true`, also accepts arbitrary PLC OPC-UA node IDs (e.g. Siemens
+/// S7-1500 SICAR point tables) for high-scale stress testing with live dynamic telemetry and
+/// instant write-echo.
 pub struct SimulatedOpcUaDriver {
     config: DriverEndpointConfig,
     space: Arc<RwLock<SimAddressSpace>>,
@@ -853,12 +1011,28 @@ pub struct SimulatedOpcUaDriver {
     last_latency_ms: Arc<AtomicU64>,
     last_error: Arc<RwLock<Option<String>>>,
     shutdown_tx: watch::Sender<bool>,
+    wildcard_sim: bool,
+    max_dynamic_nodes: usize,
+    wildcard_overrides: Arc<RwLock<HashMap<String, Value>>>,
+    wildcard_write_tx: broadcast::Sender<(String, Value)>,
 }
 
 impl SimulatedOpcUaDriver {
     /// Create a simulated driver from an explicit [`DriverEndpointConfig`].
     pub fn new(config: DriverEndpointConfig) -> Self {
+        let wildcard_sim = config
+            .extra
+            .get("wildcard_sim")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_dynamic_nodes = config
+            .extra
+            .get("max_dynamic_nodes")
+            .and_then(Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(250);
         let (shutdown_tx, _) = watch::channel(false);
+        let (wildcard_write_tx, _) = broadcast::channel(512);
         Self {
             config,
             space: Arc::new(RwLock::new(SimAddressSpace::new_automotive_oem())),
@@ -867,6 +1041,10 @@ impl SimulatedOpcUaDriver {
             last_latency_ms: Arc::new(AtomicU64::new(0)),
             last_error: Arc::new(RwLock::new(None)),
             shutdown_tx,
+            wildcard_sim,
+            max_dynamic_nodes,
+            wildcard_overrides: Arc::new(RwLock::new(HashMap::new())),
+            wildcard_write_tx,
         }
     }
 
@@ -1079,16 +1257,33 @@ impl IndustrialDriver for SimulatedOpcUaDriver {
     async fn read_nodes(&self, node_ids: &[String]) -> Result<Vec<DataValueSnapshot>> {
         self.ensure_connected()?;
         let space = self.space.read();
+        let overrides = self.wildcard_overrides.read();
+        let now_ms = Utc::now().timestamp_millis();
         let mut results = Vec::with_capacity(node_ids.len());
         for node_id in node_ids {
-            let node = space
-                .nodes
-                .get(node_id)
-                .ok_or_else(|| DriverError::NodeNotFound(node_id.clone()))?;
-            let snap = node.to_data_value_snapshot().ok_or_else(|| {
-                DriverError::Protocol(format!("node `{node_id}` does not carry a readable value"))
-            })?;
-            results.push(snap);
+            if let Some(node) = space.nodes.get(node_id) {
+                let snap = node.to_data_value_snapshot().ok_or_else(|| {
+                    DriverError::Protocol(format!("node `{node_id}` does not carry a readable value"))
+                })?;
+                results.push(snap);
+            } else if self.wildcard_sim {
+                let (value, dt) = if let Some(ov) = overrides.get(node_id) {
+                    (ov.clone(), "Variant")
+                } else {
+                    default_wildcard_value(node_id)
+                };
+                results.push(DataValueSnapshot {
+                    node_id: node_id.clone(),
+                    value,
+                    data_type: dt.to_string(),
+                    quality: "Good".to_string(),
+                    status_code: 0,
+                    source_timestamp_ms: now_ms,
+                    server_timestamp_ms: now_ms,
+                });
+            } else {
+                return Err(DriverError::NodeNotFound(node_id.clone()));
+            }
         }
         Ok(results)
     }
@@ -1096,22 +1291,27 @@ impl IndustrialDriver for SimulatedOpcUaDriver {
     async fn write_node(&self, node_id: &str, value: Value) -> Result<()> {
         self.ensure_connected()?;
         let mut space = self.space.write();
-        let node = space
-            .nodes
-            .get_mut(node_id)
-            .ok_or_else(|| DriverError::NodeNotFound(node_id.to_string()))?;
-
-        if node.node_class != NodeClass::Variable || !node.writable {
-            return Err(DriverError::NotWritable(node_id.to_string()));
+        if let Some(node) = space.nodes.get_mut(node_id) {
+            if node.node_class != NodeClass::Variable || !node.writable {
+                return Err(DriverError::NotWritable(node_id.to_string()));
+            }
+            let dt = node.data_type.as_deref().unwrap_or("Variant");
+            let coerced = Self::coerce_write_value(node_id, dt, value)?;
+            let now_ms = Utc::now().timestamp_millis();
+            node.value = Some(coerced);
+            node.source_timestamp_ms = now_ms;
+            node.server_timestamp_ms = now_ms;
+            return Ok(());
         }
-
-        let dt = node.data_type.as_deref().unwrap_or("Variant");
-        let coerced = Self::coerce_write_value(node_id, dt, value)?;
-        let now_ms = Utc::now().timestamp_millis();
-        node.value = Some(coerced);
-        node.source_timestamp_ms = now_ms;
-        node.server_timestamp_ms = now_ms;
-        Ok(())
+        drop(space);
+        if self.wildcard_sim {
+            self.wildcard_overrides
+                .write()
+                .insert(node_id.to_string(), value.clone());
+            let _ = self.wildcard_write_tx.send((node_id.to_string(), value));
+            return Ok(());
+        }
+        Err(DriverError::NodeNotFound(node_id.to_string()))
     }
 
     async fn subscribe(
@@ -1126,21 +1326,34 @@ impl IndustrialDriver for SimulatedOpcUaDriver {
             ));
         }
 
-        // Validate all requested nodes exist before spawning background ticker.
+        // Partition known SimAddressSpace nodes vs wildcard stress-test nodes.
+        let mut known_ids: Vec<String> = Vec::new();
+        let mut wildcard_dynamic: Vec<(String, WildcardBehavior)> = Vec::new();
         {
             let space = self.space.read();
             for id in node_ids {
-                if !space.nodes.contains_key(id) {
+                if space.nodes.contains_key(id) {
+                    known_ids.push(id.clone());
+                } else if self.wildcard_sim {
+                    if wildcard_dynamic.len() < self.max_dynamic_nodes {
+                        let beh = classify_wildcard_node(id);
+                        if !matches!(beh, WildcardBehavior::Static) {
+                            wildcard_dynamic.push((id.clone(), beh));
+                        }
+                    }
+                } else {
                     return Err(DriverError::NodeNotFound(id.clone()));
                 }
             }
         }
 
-        let (tx, rx) = mpsc::channel(256);
+        let (tx, rx) = mpsc::channel(4096);
         let space = Arc::clone(&self.space);
         let active_subs = Arc::clone(&self.active_subscriptions);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let watched_ids = node_ids.to_vec();
+        let mut wildcard_write_rx = self.wildcard_write_tx.subscribe();
+        let wildcard_enabled = self.wildcard_sim;
+        let wildcard_overrides = Arc::clone(&self.wildcard_overrides);
         let interval_ms = publishing_interval_ms.max(10);
 
         active_subs.fetch_add(1, Ordering::AcqRel);
@@ -1157,6 +1370,7 @@ impl IndustrialDriver for SimulatedOpcUaDriver {
             let mut last_sent: HashMap<String, Value> = HashMap::new();
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut wc_tick: u64 = 0;
 
             loop {
                 tokio::select! {
@@ -1165,15 +1379,55 @@ impl IndustrialDriver for SimulatedOpcUaDriver {
                             break;
                         }
                     }
+                    Ok((written_id, written_val)) = wildcard_write_rx.recv(), if wildcard_enabled => {
+                        let now_ms = Utc::now().timestamp_millis();
+                        last_sent.insert(written_id.clone(), written_val.clone());
+                        let snap = DataValueSnapshot {
+                            node_id: written_id,
+                            value: written_val,
+                            data_type: "Variant".to_string(),
+                            quality: "Good".to_string(),
+                            status_code: 0,
+                            source_timestamp_ms: now_ms,
+                            server_timestamp_ms: now_ms,
+                        };
+                        if tx.send(snap).await.is_err() {
+                            return;
+                        }
+                    }
                     _ = ticker.tick() => {
-                        let snapshots: Vec<DataValueSnapshot> = {
+                        wc_tick = wc_tick.wrapping_add(1);
+                        let mut snapshots: Vec<DataValueSnapshot> = if !known_ids.is_empty() {
                             let mut guard = space.write();
                             guard.step_dynamic_nodes();
-                            watched_ids
+                            known_ids
                                 .iter()
                                 .filter_map(|id| guard.nodes.get(id).and_then(SimNode::to_data_value_snapshot))
                                 .collect()
+                        } else {
+                            Vec::new()
                         };
+
+                        if wildcard_enabled && !wildcard_dynamic.is_empty() {
+                            let now_ms = Utc::now().timestamp_millis();
+                            let overrides = wildcard_overrides.read();
+                            for (id, beh) in &wildcard_dynamic {
+                                if overrides.contains_key(id) {
+                                    continue;
+                                }
+                                if let Some((val, dt)) = eval_wildcard_behavior(beh, wc_tick) {
+                                    snapshots.push(DataValueSnapshot {
+                                        node_id: id.clone(),
+                                        value: val,
+                                        data_type: dt.to_string(),
+                                        quality: "Good".to_string(),
+                                        status_code: 0,
+                                        source_timestamp_ms: now_ms,
+                                        server_timestamp_ms: now_ms,
+                                    });
+                                }
+                            }
+                        }
 
                         for snap in snapshots {
                             let changed = last_sent

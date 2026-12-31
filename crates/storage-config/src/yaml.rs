@@ -809,6 +809,7 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
                     ..HistoryPolicyOverride::default()
                 }),
                 fallback: None,
+                initial_value: None,
             },
             OntologyPropertyConfig {
                 key: "Voltage".into(),
@@ -829,6 +830,7 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
                 history_group: None,
                 history_policy: None,
                 fallback: None,
+                initial_value: None,
             },
             OntologyPropertyConfig {
                 key: "CycleDone".into(),
@@ -849,6 +851,7 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
                 history_group: None,
                 history_policy: None,
                 fallback: None,
+                initial_value: None,
             },
             OntologyPropertyConfig {
                 key: "FaultCode".into(),
@@ -869,6 +872,7 @@ pub fn write_starter_project(dir: impl AsRef<Path>) -> Result<ProjectConfig, Sto
                 history_group: None,
                 history_policy: None,
                 fallback: None,
+                initial_value: None,
             },
         ],
         actions: Vec::new(),

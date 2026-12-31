@@ -159,7 +159,7 @@ pub fn expand_project_tags(project: &ProjectConfig) -> Result<Vec<TagDefinition>
                 entity_path: Some(base.to_string()),
                 member_name: Some(member.name.clone()),
                 udt_name: Some(udt.name.clone()),
-                initial_value: None,
+                initial_value: member.initial_value.clone(),
             });
         }
     }
@@ -311,6 +311,7 @@ mod tests {
                     history_tags: BTreeMap::new(),
                     history_group: None,
                     history_policy: None,
+                    initial_value: None,
                 },
                 UdtMember {
                     name: "Fault".into(),
@@ -327,6 +328,7 @@ mod tests {
                     history_tags: BTreeMap::new(),
                     history_group: None,
                     history_policy: None,
+                    initial_value: None,
                 },
             ],
         });

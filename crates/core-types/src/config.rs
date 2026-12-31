@@ -95,6 +95,9 @@ pub struct UdtMember {
     /// Optional per-member historian policy override (mode, frequency, deadband, min_change, max_gap, dirty_data).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_policy: Option<HistoryPolicyOverride>,
+    /// Optional initial value seeded on startup when expanded into a `TagDefinition`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_value: Option<TagValue>,
 }
 
 fn default_scan_class() -> String {
@@ -187,6 +190,8 @@ pub struct OntologyPropertyConfig {
     pub history_policy: Option<HistoryPolicyOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "initial_value")]
+    pub initial_value: Option<TagValue>,
 }
 
 /// Governed control action inside a unified `*.ontology.yaml` (`ObjectType`).
@@ -283,6 +288,7 @@ impl OntologyObjectTypeConfig {
                 history_group: m.history_group.clone(),
                 history_policy: m.history_policy.clone(),
                 fallback: None,
+                initial_value: m.initial_value.clone(),
             });
         }
         Self {
@@ -337,6 +343,7 @@ impl OntologyObjectTypeConfig {
                 history_tags: p.history_tags.clone(),
                 history_group: p.history_group.clone(),
                 history_policy: p.history_policy.clone(),
+                initial_value: p.initial_value.clone(),
             });
         }
 
@@ -373,6 +380,7 @@ impl OntologyObjectTypeConfig {
                 history_tags: BTreeMap::new(),
                 history_group: None,
                 history_policy: None,
+                initial_value: None,
             });
         }
 

@@ -3087,6 +3087,7 @@ mod tests {
                     history_tags: BTreeMap::new(),
                     history_group: None,
                     history_policy: None,
+                    initial_value: None,
                 },
                 UdtMember {
                     name: "BurnerOn".into(),
@@ -3103,6 +3104,7 @@ mod tests {
                     history_tags: BTreeMap::new(),
                     history_group: None,
                     history_policy: None,
+                    initial_value: None,
                 },
             ],
         }];

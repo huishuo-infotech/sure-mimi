@@ -2,6 +2,18 @@
 
 All notable changes to **SureMimi (烁耳)** are documented in this file.
 
+## [0.2.3] - 2026-12-31
+
+### Added
+- **UDT / Unified Ontology `initial_value` Seeding**: Added optional `initial_value` on `UdtMember` and `OntologyPropertyConfig` so expanded UDT/ontology tag definitions seed deterministic startup values across YAML and SQLite config loaders.
+- **GAN Catalog `record_history` Propagation**: Propagated per-tag `record_history` metadata over the GAN reverse WebSocket catalog protocol (and bit-flag encoding) so upstream gateways respect edge historian opt-in/opt-out settings.
+- **High-Scale Wildcard S7 Stress Simulator (`suremimi-driver-sdk`)**: Added deterministic FNV-1a classified analog sine, counter, and pulse-boolean simulation behaviors for large-scale multi-PLC stress testing.
+
+### Fixed
+- **High-Scale GAN Handshake Timeout & Catalog Scan Overhead**:
+  - Pre-built and serialized the initial `gan_hello` catalog snapshot in `tokio::task::spawn_blocking` before opening the WebSocket connection so 500k–1M tag plants send `gan_hello` immediately upon connect without hitting SureAugen's 15s handshake timeout.
+  - Throttled driver status flushes (500ms) and skipped redundant 5s full-catalog scans on `>10k` tag plants when tag/derived counts are unchanged (falling back to a 120s metadata sweep alongside immediate RPC-triggered refreshes).
+
 ## [0.2.2] - 2026-12-30
 
 ### Added

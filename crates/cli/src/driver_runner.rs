@@ -632,6 +632,10 @@ async fn run_device_supervisor(
                 Ok(mut rx) => {
                     let mut health_ticker =
                         tokio::time::interval(Duration::from_millis(poll_interval_ms.max(1_000)));
+                    let mut last_status_flush = tokio::time::Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .unwrap_or_else(tokio::time::Instant::now);
+                    let mut status_dirty = false;
                     loop {
                         tokio::select! {
                             biased;
@@ -647,7 +651,12 @@ async fn run_device_supervisor(
                                         status.polls = status.polls.saturating_add(1);
                                         status.last_error = None;
                                         status.last_poll_ms = Some(Utc::now().timestamp_millis());
-                                        state.upsert_driver_status(status.clone());
+                                        status_dirty = true;
+                                        if last_status_flush.elapsed() >= Duration::from_millis(500) {
+                                            state.upsert_driver_status(status.clone());
+                                            last_status_flush = tokio::time::Instant::now();
+                                            status_dirty = false;
+                                        }
                                     }
                                     None => {
                                         status.connected = false;
@@ -658,6 +667,11 @@ async fn run_device_supervisor(
                                 }
                             }
                             _ = health_ticker.tick() => {
+                                if status_dirty {
+                                    state.upsert_driver_status(status.clone());
+                                    last_status_flush = tokio::time::Instant::now();
+                                    status_dirty = false;
+                                }
                                 let health = driver.health();
                                 if !health.connected {
                                     status.connected = false;

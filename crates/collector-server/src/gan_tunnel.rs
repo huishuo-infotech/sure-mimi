@@ -98,6 +98,10 @@ pub struct GanTunnelStatus {
     pub last_error: Option<String>,
 }
 
+fn default_record_history() -> bool {
+    true
+}
+
 /// Tag catalog entry advertised to SureAugen in `gan_hello` and `gan_catalog`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GanCatalogItem {
@@ -107,6 +111,8 @@ pub struct GanCatalogItem {
     pub data_type: DataType,
     pub unit: String,
     pub alias: String,
+    #[serde(default = "default_record_history")]
+    pub record_history: bool,
     pub value: TagValue,
     pub quality: Quality,
     pub timestamp_ns: i64,
@@ -343,6 +349,7 @@ pub fn build_gan_catalog(state: &CollectorState) -> Vec<GanCatalogItem> {
             ),
         };
         let (unit, alias) = resolve_tag_unit_and_alias(state, tag_id, mem_meta.as_ref());
+        let record_history = state.tag_engine.is_history_enabled(tag_id);
 
         catalog.push(GanCatalogItem {
             tag_id,
@@ -351,6 +358,7 @@ pub fn build_gan_catalog(state: &CollectorState) -> Vec<GanCatalogItem> {
             data_type,
             unit,
             alias,
+            record_history,
             value,
             quality,
             timestamp_ns,
@@ -531,11 +539,14 @@ pub struct GanCatalogTracker {
 
 impl GanCatalogTracker {
     fn sig(item: &GanCatalogItem) -> (u32, u8, u8, String, String) {
-        let kind_u8 = match item.kind {
+        let mut kind_u8 = match item.kind {
             TagKind::Device => 0,
             TagKind::Memory => 1,
             TagKind::Derived => 2,
         };
+        if item.record_history {
+            kind_u8 |= 0x80;
+        }
         let dt_u8 = item.data_type as u8;
         (
             item.tag_id.raw(),
@@ -813,6 +824,62 @@ async fn run_gan_session(
         }
     }
 
+    let ident = state.identity_snapshot();
+    // Pre-build `gan_hello` catalog snapshot OFF the async executor BEFORE opening the WebSocket,
+    // so 500k–1M tag plants send `gan_hello` within milliseconds of TCP/WS connect and never
+    // trigger SureAugen's 15s handshake timeout.
+    let state_for_cat = state.clone();
+    let ident_for_cat = ident.clone();
+    let fp_for_cat = fingerprint.to_string();
+    let tok_for_cat = token_clean.clone();
+    let prefix_for_cat = config.tag_prefix.clone();
+    let seq_for_cat = *last_seq;
+    let prep = tokio::task::spawn_blocking(move || {
+        let mut full_initial = build_gan_catalog(&state_for_cat);
+        let mut catalog_tracker = GanCatalogTracker::default();
+        catalog_tracker.reset_from(&full_initial);
+        let pending_initial_overflow: Vec<GanCatalogItem> =
+            if full_initial.len() > GAN_CATALOG_CHUNK_SIZE {
+                full_initial.split_off(GAN_CATALOG_CHUNK_SIZE)
+            } else {
+                Vec::new()
+            };
+        let hello = GanHelloMsg {
+            msg_type: "gan_hello".to_string(),
+            protocol_version: 1,
+            instance_id: ident_for_cat.instance_id,
+            display_name: ident_for_cat.display_name,
+            site: ident_for_cat.site,
+            workshop: ident_for_cat.workshop,
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            fingerprint: fp_for_cat,
+            token: tok_for_cat,
+            tag_prefix: prefix_for_cat,
+            last_seq: seq_for_cat,
+            catalog: full_initial,
+        };
+        serde_json::to_string(&hello)
+            .map(|hello_json| (hello_json, catalog_tracker, pending_initial_overflow))
+    })
+    .await;
+
+    let (hello_json, mut catalog_tracker, pending_initial_overflow) = match prep {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            return SessionOutcome::Disconnected {
+                was_approved: false,
+                reason: format!("failed to serialize gan_hello: {err}"),
+            };
+        }
+        Err(err) => {
+            return SessionOutcome::Disconnected {
+                was_approved: false,
+                reason: format!("failed to prepare gan_hello catalog: {err}"),
+            };
+        }
+    };
+    let mut overflow_to_send = Some(pending_initial_overflow);
+
     let (ws_stream, _resp) =
         match tokio_tungstenite::connect_async_with_config(request, None, true).await {
         Ok(pair) => pair,
@@ -824,7 +891,6 @@ async fn run_gan_session(
         }
     };
 
-    let ident = state.identity_snapshot();
     info!(
         augen_url = %ws_url,
         instance_id = %ident.instance_id,
@@ -841,45 +907,6 @@ async fn run_gan_session(
     });
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
-
-    // 1. Send `gan_hello` with bounded first catalog chunk + fingerprint + token + tag_prefix + last_seq.
-    //    Any overflow items beyond `GAN_CATALOG_CHUNK_SIZE` are streamed immediately upon approval
-    //    so 100k–1M tag plants never exceed WebSocket single-frame limits.
-    let mut full_initial = build_gan_catalog(state);
-    let mut catalog_tracker = GanCatalogTracker::default();
-    catalog_tracker.reset_from(&full_initial);
-    let pending_initial_overflow: Vec<GanCatalogItem> =
-        if full_initial.len() > GAN_CATALOG_CHUNK_SIZE {
-            full_initial.split_off(GAN_CATALOG_CHUNK_SIZE)
-        } else {
-            Vec::new()
-        };
-    let mut overflow_to_send = Some(pending_initial_overflow);
-
-    let hello = GanHelloMsg {
-        msg_type: "gan_hello".to_string(),
-        protocol_version: 1,
-        instance_id: ident.instance_id.clone(),
-        display_name: ident.display_name.clone(),
-        site: ident.site.clone(),
-        workshop: ident.workshop.clone(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        fingerprint: fingerprint.to_string(),
-        token: token_clean,
-        tag_prefix: config.tag_prefix.clone(),
-        last_seq: *last_seq,
-        catalog: full_initial,
-    };
-
-    let hello_json = match serde_json::to_string(&hello) {
-        Ok(j) => j,
-        Err(err) => {
-            return SessionOutcome::Disconnected {
-                was_approved: false,
-                reason: format!("failed to serialize gan_hello: {err}"),
-            };
-        }
-    };
     if let Err(err) = ws_tx.send(WsMsg::Text(hello_json.into())).await {
         return SessionOutcome::Disconnected {
             was_approved: false,
@@ -899,6 +926,12 @@ async fn run_gan_session(
     // Consume the immediate first tick so periodic refreshes fire after 1s/5s.
     catalog_ticker.tick().await;
     let mut secs_since_catalog: u64 = 0;
+    let mut secs_since_full_scan: u64 = 0;
+    let mut pending_tx_frames: u64 = 0;
+    let mut last_struct_counts: (usize, usize) = (
+        state.tag_engine.tag_count(),
+        state.derived_engine.list_rules().len(),
+    );
 
     loop {
         tokio::select! {
@@ -912,9 +945,7 @@ async fn run_gan_session(
                             };
                         }
                         *last_seq = (*last_seq).max(state.subscription_hub.current_seq());
-                        update_status(state, status_key, |s| {
-                            s.tx_frames = s.tx_frames.saturating_add(1);
-                        });
+                        pending_tx_frames = pending_tx_frames.saturating_add(1);
                     }
                     None => {
                         return SessionOutcome::Disconnected {
@@ -940,7 +971,12 @@ async fn run_gan_session(
                     if refresh_catalog {
                         let current = build_gan_catalog(state);
                         let (changed, removed) = catalog_tracker.diff_and_update(current);
+                        last_struct_counts = (
+                            state.tag_engine.tag_count(),
+                            state.derived_engine.list_rules().len(),
+                        );
                         secs_since_catalog = 0;
+                        secs_since_full_scan = 0;
                         let chunks = build_chunked_catalog_msgs(
                             &ident.instance_id,
                             config.tag_prefix.as_deref(),
@@ -964,28 +1000,50 @@ async fn run_gan_session(
                 }
             }
             _ = catalog_ticker.tick(), if approved => {
+                if pending_tx_frames > 0 {
+                    let delta = pending_tx_frames;
+                    pending_tx_frames = 0;
+                    update_status(state, status_key, |s| {
+                        s.tx_frames = s.tx_frames.saturating_add(delta);
+                    });
+                }
                 secs_since_catalog = secs_since_catalog.saturating_add(1);
+                secs_since_full_scan = secs_since_full_scan.saturating_add(1);
                 if secs_since_catalog >= CATALOG_REFRESH_INTERVAL_SECS {
                     secs_since_catalog = 0;
-                    let current = build_gan_catalog(state);
-                    let (changed, removed) = catalog_tracker.diff_and_update(current);
-                    if !changed.is_empty() || !removed.is_empty() {
-                        let chunks = build_chunked_catalog_msgs(
-                            &ident.instance_id,
-                            config.tag_prefix.as_deref(),
-                            state.subscription_hub.current_seq(),
-                            changed,
-                            removed,
-                            true,
-                            GAN_CATALOG_CHUNK_SIZE,
-                        );
-                        for msg in chunks {
-                            if let Ok(json) = serde_json::to_string(&msg) {
-                                if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
-                                    return SessionOutcome::Disconnected {
-                                        was_approved: approved,
-                                        reason: format!("failed to send incremental gan_catalog: {err}"),
-                                    };
+                    let cur_counts = (
+                        state.tag_engine.tag_count(),
+                        state.derived_engine.list_rules().len(),
+                    );
+                    // On high-scale plants (>10k tags), skip expensive full-catalog scans
+                    // every 5s when structural tag/derived counts are unchanged (RPC mutations
+                    // already trigger immediate refresh, and a full metadata check runs every 120s).
+                    let should_scan = cur_counts.0 <= 10_000
+                        || cur_counts != last_struct_counts
+                        || secs_since_full_scan >= 120;
+                    if should_scan {
+                        secs_since_full_scan = 0;
+                        last_struct_counts = cur_counts;
+                        let current = build_gan_catalog(state);
+                        let (changed, removed) = catalog_tracker.diff_and_update(current);
+                        if !changed.is_empty() || !removed.is_empty() {
+                            let chunks = build_chunked_catalog_msgs(
+                                &ident.instance_id,
+                                config.tag_prefix.as_deref(),
+                                state.subscription_hub.current_seq(),
+                                changed,
+                                removed,
+                                true,
+                                GAN_CATALOG_CHUNK_SIZE,
+                            );
+                            for msg in chunks {
+                                if let Ok(json) = serde_json::to_string(&msg) {
+                                    if let Err(err) = ws_tx.send(WsMsg::Text(json.into())).await {
+                                        return SessionOutcome::Disconnected {
+                                            was_approved: approved,
+                                            reason: format!("failed to send incremental gan_catalog: {err}"),
+                                        };
+                                    }
                                 }
                             }
                         }
@@ -1332,6 +1390,7 @@ mod tests {
             data_type: DataType::F64,
             unit: unit.to_string(),
             alias: String::new(),
+            record_history: true,
             value: TagValue::F64(val),
             quality: Quality::GOOD,
             timestamp_ns: 1_700_000_000_000_000_000,
